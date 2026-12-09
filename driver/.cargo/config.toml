@@ -1,0 +1,25 @@
+# The part of the compiler crates' build environment that is the same for every Rust version.
+# `bin/build` adds what belongs to one version (CFG_RELEASE, CFG_VERSION and the rest, read from
+# the native toolchain) and the standard library to link, so a bare `cargo build` here stops at the
+# first `env!("CFG_...")` and never produces a compiler that misnames itself.
+[build]
+target = "wasm32-wasip1"
+
+[env]
+RUSTC_BOOTSTRAP = "1"
+CFG_LIBDIR_RELATIVE = "lib"
+RUSTC_INSTALL_BINDIR = "bin"
+
+# `rp_fills` selects our fills at the holes the patches cut (patches/rust/<version>/); without it
+# the patched tree compiles as upstream's.
+[target.wasm32-wasip1]
+rustflags = [
+    "-Zunstable-options",
+    "--cfg=windows_raw_dylib",
+    "-Zmacro-backtrace",
+    "--check-cfg=cfg(bootstrap)",
+    "--cfg=rp_fills",
+    "--check-cfg=cfg(rp_fills)",
+]
+# The stack the modules are linked with is not here: `bin/build` adds `-zstack-size` from
+# `settings.sh`, the one place that number is written.

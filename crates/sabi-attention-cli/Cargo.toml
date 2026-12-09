@@ -1,0 +1,18 @@
+[package]
+name = "sabi-attention-cli"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+description = "Dual-head attention CLI and AgentHost lifecycle hook driver for sabi's compiler-grounded attention model."
+
+[[bin]]
+name = "sabi-attention"
+path = "src/main.rs"
+
+[dependencies]
+sabi-attention.workspace = true
+sabi-scorer = { path = "../sabi-scorer" }
+
+[lints]
+workspace = true

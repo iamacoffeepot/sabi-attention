@@ -1,0 +1,68 @@
+# A member of the factory workspace (factory/Cargo.toml), like the lower crate beside it: compiled against the one
+# patched copy of the pinned rustc source behind factory/rust, for wasm32-wasip1 (the program) and for the native
+# host (the development tools). Each `extern crate rustc_*` line in src/lib.rs has a path dependency here.
+[package]
+name = "sabi-analyse-driver"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "The analyse-and-lower program's front: input artifacts in, result artifacts out, stopping at Cranelift IR."
+workspace = ".."
+# Sets `rp_rust_before_1_100` from the compiler source's own version (the file says what differs there).
+build = "rust-version.rs"
+
+[lib]
+name = "sabi_analyse_driver"
+path = "src/lib.rs"
+
+# The program: the run contract's fixed directories and nothing else.
+[[bin]]
+name = "analyse"
+path = "src/bin/analyse/main.rs"
+
+# Development tools around the program: pack a source directory into an input, run natively, unpack a result.
+[[bin]]
+name = "analyse-native"
+path = "src/bin/analyse-native/main.rs"
+
+# Native RUSTC_WRAPPER binary that runs the shared MIR attention pass on arbitrary Cargo workspaces.
+[[bin]]
+name = "sabi-attention-rustc"
+path = "src/bin/sabi-attention-rustc/main.rs"
+
+[dependencies]
+sabi-analyse-lower = { path = "../sabi/programs/analyse/lower" }
+# Contracts v1 and the program side of the run contract, from team harness. Both are free of third-party crates.
+sabi-contracts = { path = "../sabi/crates/sabi-contracts" }
+sabi-program = { path = "../sabi/crates/sabi-program" }
+sabi-attention = { path = "../../crates/sabi-attention" }
+# `extern crate rustc_driver;` in src/lib.rs means "the library the compiler lives in". In a program that is the
+# crate that completes the compiler crates at the proc macro hole (0001): team macro's relay, which runs a macro
+# program through team harness's hosts (the runner's `rp_macro_host` imports in the module, `rp-macro-host`
+# natively). So the module instantiates only under `rp-run`. Named here by team analyse-host on the coordinator's
+# order (teams/analyse-lower/inbox/analyse-host-manifests-and-metadata.md).
+rustc_driver = { package = "sabi-macro-bridge", path = "../sabi/programs/macro/bridge" }
+rustc_attr_parsing = { path = "../sabi/factory/rust/compiler/rustc_attr_parsing" }
+rustc_codegen_ssa = { path = "../sabi/factory/rust/compiler/rustc_codegen_ssa" }
+rustc_data_structures = { path = "../sabi/factory/rust/compiler/rustc_data_structures" }
+# Upstream's own driver: `run_compiler` and `Callbacks`, the interface clippy and miri are built on.
+# `max_level_info`: the log levels above `INFO` are compiled out, as in an official rustc (upstream's build sets
+# the feature unless it is asked for debug logging), so `RUSTC_LOG` means what it means natively (src/logger.rs).
+rustc_driver_impl = { path = "../sabi/factory/rust/compiler/rustc_driver_impl", features = ["max_level_info"] }
+rustc_errors = { path = "../sabi/factory/rust/compiler/rustc_errors" }
+rustc_hir = { path = "../sabi/factory/rust/compiler/rustc_hir" }
+rustc_index = { path = "../sabi/factory/rust/compiler/rustc_index" }
+rustc_interface = { path = "../sabi/factory/rust/compiler/rustc_interface" }
+rustc_lint_defs = { path = "../sabi/factory/rust/compiler/rustc_lint_defs" }
+rustc_metadata = { path = "../sabi/factory/rust/compiler/rustc_metadata" }
+rustc_middle = { path = "../sabi/factory/rust/compiler/rustc_middle" }
+rustc_serialize = { path = "../sabi/factory/rust/compiler/rustc_serialize" }
+rustc_session = { path = "../sabi/factory/rust/compiler/rustc_session" }
+rustc_span = { path = "../sabi/factory/rust/compiler/rustc_span" }
+rustc_structures = { path = "../sabi/factory/rust/compiler/rustc_structures" }
+rustc_target = { path = "../sabi/factory/rust/compiler/rustc_target" }
+rustc_type_ir = { path = "../sabi/factory/rust/compiler/rustc_type_ir" }
+# Not used here: named only to turn on its `std` feature for the whole module. miniz_oxide (the compiler's zlib) asks
+# for simd-adler32 with no features, and with simd128 (xtask/src/build.rs, PROGRAM_TARGET_FEATURES) simd-adler32
+# 0.3.7 compiles its wasm32 vector code, which names `std::mem::transmute` and does not build without `std`.
+simd-adler32 = { version = "0.3.7", default-features = false, features = ["std"] }

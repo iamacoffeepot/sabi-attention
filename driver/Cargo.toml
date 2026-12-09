@@ -1,0 +1,18 @@
+[workspace]
+resolver = "2"
+exclude = ["sabi"]
+members = [
+    "analyse-attention",
+]
+
+[profile.dev]
+debug = false
+
+[profile.release]
+debug = false
+
+[patch.crates-io]
+rustc-hash = { path = "sabi/factory/rust/patched-crates/rustc-hash" }
+hashbrown = { path = "sabi/factory/rust/patched-crates/hashbrown" }
+hashbrown-0-16 = { package = "hashbrown", path = "sabi/factory/rust/patched-crates/hashbrown-0-16" }
+wasmi_core = { path = "sabi/factory/rust/patched-crates/wasmi_core" }

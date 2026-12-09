@@ -1,0 +1,60 @@
+#!/usr/bin/env bash
+# The factory's RUSTC_WRAPPER (bin/build-environment.sh sets it): rustc, with the directory the
+# checkout sits in taken out of the one place cargo puts it.
+#   rustc-any-directory <rustc> <rustc arguments...>
+#
+# cargo gives every crate a `-C metadata=<hash>`, which rustc makes the crate's identity from:
+# the hash in each of its mangled symbols. For a path package cargo hashes the package's path,
+# relative to the workspace directory when the package lies under it and absolute when it does
+# not. The compiler crates lie under it (behind factory/rust). Our own crates do not: they are
+# members by a path that leaves factory/ (`../programs/...`, `../harness/...`), so their symbol
+# hashes followed the checkout's place and one commit built in two directories gave two modules
+# (teams/analyse-host/experiments/checkout-path/metadata-of-a-path-package shows it in small).
+#
+# So for a crate whose source cargo names by an absolute path inside this repository, the
+# metadata is made here instead, from what identifies the crate and holds no host path: its name,
+# its source file relative to the repository, its kinds, edition, target, `--cfg`s, version, and
+# whether it is a test. Every other crate, and every other argument, passes through untouched.
+#
+# RP_FACTORY_REPOSITORY is the repository's top directory as cargo names it.
+# RP_FACTORY_METADATA_LOG, when set, is a file that gets one line per crate renamed:
+# `crate=<name> source=<path in the repository> metadata=<ours> cargo=<cargo's>`.
+set -uo pipefail
+rustc="$1"
+shift
+repository="${RP_FACTORY_REPOSITORY:-}"
+source_file=""
+if [[ -n "$repository" ]]; then
+    for argument in "$@"; do
+        [[ "$argument" != "$repository"/*.rs ]] || source_file="$argument"
+    done
+fi
+[[ -n "$source_file" ]] || exec "$rustc" "$@"
+
+identity="source=${source_file#"$repository"/} version=${CARGO_PKG_VERSION:-}"
+crate_name=""
+cargo_metadata=""
+previous=""
+for argument in "$@"; do
+    case "$previous $argument" in
+        "--crate-name "*) crate_name="$argument"; identity+=" name=$argument" ;;
+        "--crate-type "* | "--target "* | "--cfg "*) identity+=" ${previous#--}=$argument" ;;
+        "-C metadata="*) cargo_metadata="${argument#metadata=}" ;;
+        "-C opt-level="* | "-C panic="* | "-C debug-assertions="*) identity+=" $argument" ;;
+    esac
+    case "$argument" in
+        --edition=* | --test) identity+=" $argument" ;;
+    esac
+    previous="$argument"
+done
+[[ -n "$cargo_metadata" ]] || exec "$rustc" "$@"
+metadata=$(printf '%s' "$identity" | sha256sum | cut -c1-16)
+if [[ -n "${RP_FACTORY_METADATA_LOG:-}" ]]; then
+    printf 'crate=%s source=%s metadata=%s cargo=%s\n' "$crate_name" "${source_file#"$repository"/}" "$metadata" "$cargo_metadata" >>"$RP_FACTORY_METADATA_LOG"
+fi
+arguments=()
+for argument in "$@"; do
+    [[ "$argument" != "metadata=$cargo_metadata" ]] || argument="metadata=$metadata"
+    arguments+=("$argument")
+done
+exec "$rustc" "${arguments[@]}"

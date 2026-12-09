@@ -1,0 +1,13 @@
+
+[package]
+name = "sabi-scorer"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+description = "Zero-dependency learned MIR salience scorer, dual-head trainer, and profile comparator"
+
+[dependencies]
+
+[lints]
+workspace = true
