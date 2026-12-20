@@ -2862,6 +2862,7 @@ dependencies = [
  "rustc_type_ir",
  "sabi-analyse-lower",
  "sabi-attention",
+ "sabi-attention-pass",
  "sabi-contracts",
  "sabi-macro-bridge",
  "sabi-program",
@@ -2889,6 +2890,17 @@ dependencies = [
 [[package]]
 name = "sabi-attention"
 version = "0.1.0"
+
+[[package]]
+name = "sabi-attention-pass"
+version = "0.1.0"
+dependencies = [
+ "rustc_data_structures",
+ "rustc_hir",
+ "rustc_middle",
+ "rustc_span",
+ "sabi-attention",
+]
 
 [[package]]
 name = "sabi-contracts"

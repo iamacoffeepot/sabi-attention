@@ -853,7 +853,7 @@ fn build_runtime_bridge_frames(tcx: TyCtxt<'_>, mir: &MirSummary) -> Vec<Attenti
     if mir.runtime_bridges.is_empty() {
         return Vec::new();
     }
-    let mut by_caller: BTreeMap<String, Vec<&crate::attention::mir_locks::RuntimeBridgeSite>> = BTreeMap::new();
+    let mut by_caller: BTreeMap<String, Vec<&crate::mir_locks::RuntimeBridgeSite>> = BTreeMap::new();
     for site in &mir.runtime_bridges {
         by_caller.entry(site.caller_name.clone()).or_default().push(site);
     }
@@ -962,7 +962,7 @@ fn build_unbounded_wait_frames(tcx: TyCtxt<'_>, mir: &MirSummary) -> Vec<Attenti
     if mir.unbounded_waits.is_empty() {
         return Vec::new();
     }
-    let mut by_caller: BTreeMap<String, Vec<&crate::attention::mir_locks::UnboundedWaitSite>> = BTreeMap::new();
+    let mut by_caller: BTreeMap<String, Vec<&crate::mir_locks::UnboundedWaitSite>> = BTreeMap::new();
     for site in &mir.unbounded_waits {
         by_caller.entry(site.caller_name.clone()).or_default().push(site);
     }
@@ -1045,7 +1045,7 @@ fn build_deep_hazard_frames(tcx: TyCtxt<'_>, mir: &MirSummary, hazards: &Hazards
     let mut frames = Vec::new();
 
     // 1. Drop impl hazards
-    let mut drops_by_fn: BTreeMap<String, Vec<&crate::attention::hazards::DropHazardSite>> = BTreeMap::new();
+    let mut drops_by_fn: BTreeMap<String, Vec<&crate::hazards::DropHazardSite>> = BTreeMap::new();
     for site in &hazards.drop_hazards {
         drops_by_fn.entry(site.drop_fn_name.clone()).or_default().push(site);
     }
@@ -1096,7 +1096,7 @@ fn build_deep_hazard_frames(tcx: TyCtxt<'_>, mir: &MirSummary, hazards: &Hazards
     }
 
     // 2. Silently discarded I/O / channel Result
-    let mut ignored_by_fn: BTreeMap<String, Vec<&crate::attention::hazards::IgnoredIoResultSite>> = BTreeMap::new();
+    let mut ignored_by_fn: BTreeMap<String, Vec<&crate::hazards::IgnoredIoResultSite>> = BTreeMap::new();
     for site in &hazards.ignored_io_results {
         ignored_by_fn.entry(site.caller_name.clone()).or_default().push(site);
     }
@@ -1141,7 +1141,7 @@ fn build_deep_hazard_frames(tcx: TyCtxt<'_>, mir: &MirSummary, hazards: &Hazards
     }
 
     // 3. Quadratic loop ops (`Vec::remove`, `slice::contains`, whole-collection clone inside CFG loop)
-    let mut quad_by_fn: BTreeMap<String, Vec<&crate::attention::hazards::QuadraticLoopSite>> = BTreeMap::new();
+    let mut quad_by_fn: BTreeMap<String, Vec<&crate::hazards::QuadraticLoopSite>> = BTreeMap::new();
     for site in &hazards.quadratic_loop_ops {
         quad_by_fn.entry(site.caller_name.clone()).or_default().push(site);
     }
@@ -1186,7 +1186,7 @@ fn build_deep_hazard_frames(tcx: TyCtxt<'_>, mir: &MirSummary, hazards: &Hazards
     }
 
     // 4. Unsafe escape-hatch boundaries
-    let mut unsafe_by_owner: BTreeMap<String, Vec<&crate::attention::hazards::UnsafeBoundarySite>> = BTreeMap::new();
+    let mut unsafe_by_owner: BTreeMap<String, Vec<&crate::hazards::UnsafeBoundarySite>> = BTreeMap::new();
     for site in &hazards.unsafe_boundaries {
         unsafe_by_owner.entry(site.owner_name.clone()).or_default().push(site);
     }
@@ -1322,7 +1322,7 @@ fn build_deep_hazard_frames(tcx: TyCtxt<'_>, mir: &MirSummary, hazards: &Hazards
     }
 
     // 7. Unbounded channels
-    let mut chans_by_fn: BTreeMap<String, Vec<&crate::attention::hazards::UnboundedChannelSite>> = BTreeMap::new();
+    let mut chans_by_fn: BTreeMap<String, Vec<&crate::hazards::UnboundedChannelSite>> = BTreeMap::new();
     for site in &hazards.unbounded_channels {
         chans_by_fn.entry(site.caller_name.clone()).or_default().push(site);
     }
@@ -1367,7 +1367,7 @@ fn build_deep_hazard_frames(tcx: TyCtxt<'_>, mir: &MirSummary, hazards: &Hazards
     }
 
     // 8. Unsynced disk rename mutations
-    let mut disk_by_fn: BTreeMap<String, Vec<&crate::attention::hazards::UnsyncedDiskSite>> = BTreeMap::new();
+    let mut disk_by_fn: BTreeMap<String, Vec<&crate::hazards::UnsyncedDiskSite>> = BTreeMap::new();
     for site in &hazards.unsynced_disk_mutations {
         disk_by_fn.entry(site.caller_name.clone()).or_default().push(site);
     }
