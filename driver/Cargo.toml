@@ -2,6 +2,7 @@
 resolver = "2"
 exclude = ["sabi"]
 members = [
+    "sabi-attention-pass",
     "analyse-attention",
 ]
 

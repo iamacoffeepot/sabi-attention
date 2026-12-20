@@ -36,6 +36,7 @@ sabi-analyse-lower = { path = "../sabi/programs/analyse/lower" }
 sabi-contracts = { path = "../sabi/crates/sabi-contracts" }
 sabi-program = { path = "../sabi/crates/sabi-program" }
 sabi-attention = { path = "../../crates/sabi-attention" }
+sabi-attention-pass = { path = "../sabi-attention-pass" }
 # `extern crate rustc_driver;` in src/lib.rs means "the library the compiler lives in". In a program that is the
 # crate that completes the compiler crates at the proc macro hole (0001): team macro's relay, which runs a macro
 # program through team harness's hosts (the runner's `rp_macro_host` imports in the module, `rp-macro-host`

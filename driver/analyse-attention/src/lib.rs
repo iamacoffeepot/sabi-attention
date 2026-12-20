@@ -35,7 +35,7 @@ extern crate rustc_type_ir;
 #[allow(unused_extern_crates)]
 extern crate rustc_driver;
 
-pub mod attention;
+pub use sabi_attention_pass as attention;
 pub mod backend;
 mod checked;
 mod copies;

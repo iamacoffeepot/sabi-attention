@@ -1,0 +1,15 @@
+[package]
+name = "sabi-attention-pass"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+description = "Typed rustc_middle::mir + HIR attention pass for sabi-attention inside Sabi's analyse driver"
+
+[dependencies]
+sabi-attention = { path = "../../crates/sabi-attention" }
+
+rustc_data_structures = { path = "../sabi/factory/rust/compiler/rustc_data_structures" }
+rustc_hir = { path = "../sabi/factory/rust/compiler/rustc_hir" }
+rustc_middle = { path = "../sabi/factory/rust/compiler/rustc_middle" }
+rustc_span = { path = "../sabi/factory/rust/compiler/rustc_span" }

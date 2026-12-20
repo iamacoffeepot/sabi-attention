@@ -4,6 +4,13 @@
 //! dependency graphs via `TyCtxt` to emit quantized, coupled attention frames
 //! (`sabi-attention.json`) into the compiler's output directory.
 
+#![feature(rustc_private)]
+
+extern crate rustc_data_structures;
+extern crate rustc_hir;
+extern crate rustc_middle;
+extern crate rustc_span;
+
 mod bounds;
 mod classify;
 mod cohesion;
@@ -22,7 +29,7 @@ use sabi_attention::json::report_to_json;
 
 /// Runs the multi-scale attention pass for the compiled crate and writes `sabi-attention.json`
 /// into the current working directory (which `compile` sets to the run's output directory).
-pub(crate) fn emit(tcx: TyCtxt<'_>) {
+pub fn emit(tcx: TyCtxt<'_>) {
     emit_to_path(tcx, Path::new(ATTENTION_OUTPUT_FILENAME));
 }
 
