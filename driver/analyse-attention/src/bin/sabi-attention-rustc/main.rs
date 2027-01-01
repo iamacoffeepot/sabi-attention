@@ -1,4 +1,4 @@
-//! Native `RUSTC_WRAPPER` binary that runs `sabi-analyse-driver`'s MIR attention pass
+//! Native `RUSTC_WRAPPER` binary that runs the MIR attention pass
 //! on arbitrary multi-file Cargo workspaces.
 //!
 //! Usage via Cargo:
@@ -244,7 +244,7 @@ impl Callbacks for AttentionCallbacks {
     }
 
     fn after_analysis<'tcx>(&mut self, _compiler: &interface::Compiler, tcx: TyCtxt<'tcx>) -> Compilation {
-        sabi_analyse_driver::attention::emit_to_path(tcx, &self.output_path);
+        sabi_attention_pass::emit_to_path(tcx, &self.output_path);
         if self.stop_after_analysis {
             Compilation::Stop
         } else {

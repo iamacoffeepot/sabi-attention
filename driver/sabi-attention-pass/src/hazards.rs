@@ -8,14 +8,15 @@ use rustc_hir::def::DefKind;
 use rustc_hir::{self as hir, BlockCheckMode, UnsafeSource};
 use rustc_hir::intravisit::{self, Visitor};
 use rustc_middle::mir::{
-    BasicBlock, Body, Local, Operand, ProjectionElem, Rvalue, START_BLOCK, StatementKind, TerminatorKind,
+    BasicBlock, Body, Local, Operand, Place, ProjectionElem, Rvalue, START_BLOCK, StatementKind, TerminatorKind,
 };
 use rustc_middle::ty::{self, TyCtxt, TypingEnv};
 use rustc_span::def_id::{DefId, LocalDefId};
 use sabi_attention::model::SourceSpan;
 
+use super::scans::repeated_scans;
 use super::classify::{
-    CalleeClass, canonical_def_path, classify_callee, is_async_sync_bridge_callee, is_explicit_panic_callee,
+    CalleeClass, call_receiver, canonical_def_path, classify_callee, is_async_sync_bridge_callee, is_explicit_panic_callee,
     span_to_source_span,
 };
 
@@ -45,7 +46,7 @@ pub(crate) struct IgnoredIoResultSite {
     pub(crate) span: SourceSpan,
 }
 
-/// One O(N) container operation or whole-collection clone inside a MIR CFG loop.
+/// One O(N) container operation that a loop repeats on the same collection.
 #[derive(Clone, Debug)]
 pub(crate) struct QuadraticLoopSite {
     pub(crate) caller_def_id: LocalDefId,
@@ -152,7 +153,7 @@ pub(crate) fn analyze_deep_hazards(tcx: TyCtxt<'_>) -> HazardsSummary {
         .collect();
 
     let direct_sync_fns = collect_transitive_sync_fns(tcx, &body_owners);
-    let transitive_linear_scans = collect_transitive_linear_scan_fns(tcx, &body_owners);
+    summary.quadratic_loop_ops = repeated_scans(tcx, &body_owners);
 
     for def_id in body_owners {
         let body = tcx.optimized_mir(def_id.to_def_id());
@@ -163,14 +164,6 @@ pub(crate) fn analyze_deep_hazards(tcx: TyCtxt<'_>) -> HazardsSummary {
         }
 
         scan_ignored_io_results(tcx, def_id, &caller_name, body, &mut summary.ignored_io_results);
-        scan_quadratic_loops(
-            tcx,
-            def_id,
-            &caller_name,
-            body,
-            &transitive_linear_scans,
-            &mut summary.quadratic_loop_ops,
-        );
         scan_unsafe_ops(tcx, def_id, &caller_name, &mut summary.unsafe_boundaries);
         scan_unbounded_channels(tcx, def_id, &caller_name, body, &mut summary.unbounded_channels);
         scan_unsynced_disk_mutations(
@@ -223,9 +216,10 @@ fn scan_drop_hazards<'tcx>(
         let kind = if is_explicit_panic_callee(&canonical, &display) {
             Some(DropHazardKind::PanicInDrop)
         } else if matches!(
-            classify_callee(tcx, callee_did),
+            classify_callee(tcx, callee_did, call_receiver(tcx, func.ty(body, tcx))),
             CalleeClass::BlockingOrIo | CalleeClass::LockAcquire | CalleeClass::ThreadOrPoolSpawn
-        ) || is_async_sync_bridge_callee(&canonical, &display)
+        ) && !is_file_removal(&display)
+            || is_async_sync_bridge_callee(&canonical, &display)
         {
             Some(DropHazardKind::BlockingInDrop)
         } else {
@@ -245,6 +239,12 @@ fn scan_drop_hazards<'tcx>(
             }
         }
     }
+}
+
+/// Whether a call deletes a file or a directory. A temporary file that cleans up after itself does this in `drop`, and
+/// it waits for nothing but the disk.
+fn is_file_removal(display: &str) -> bool {
+    display.starts_with("std::fs::remove_")
 }
 
 fn scan_ignored_io_results<'tcx>(
@@ -312,112 +312,6 @@ fn scan_ignored_io_results<'tcx>(
                     caller_def_id: def_id,
                     caller_name: caller_name.to_owned(),
                     callee_name: display,
-                    span,
-                });
-            }
-        }
-    }
-}
-
-/// Computes the fixed-point map of local functions and closures that transitively invoke a
-/// linear-time collection operation (such as `slice::contains` or `Vec::remove`) across helper
-/// calls and combinator closures.
-fn collect_transitive_linear_scan_fns(
-    tcx: TyCtxt<'_>,
-    body_owners: &[LocalDefId],
-) -> FxHashMap<LocalDefId, String> {
-    let mut linear_fns: FxHashMap<LocalDefId, String> = FxHashMap::default();
-    let mut local_deps: FxHashMap<LocalDefId, Vec<LocalDefId>> = FxHashMap::default();
-
-    for &def_id in body_owners {
-        let body = tcx.optimized_mir(def_id.to_def_id());
-        let mut deps = Vec::new();
-        for bb_data in body.basic_blocks.iter() {
-            if bb_data.is_cleanup {
-                continue;
-            }
-            for stmt in &bb_data.statements {
-                if let StatementKind::Assign(assign) = &stmt.kind
-                    && let (_, Rvalue::Aggregate(kind, _)) = assign.as_ref()
-                    && let rustc_middle::mir::AggregateKind::Closure(c_did, _) = kind.as_ref()
-                    && let Some(local_c) = c_did.as_local()
-                {
-                    deps.push(local_c);
-                }
-            }
-            let Some(term) = &bb_data.terminator else { continue };
-            let TerminatorKind::Call { func, .. } = &term.kind else { continue };
-            let Some(callee_did) = resolve_call_target_did(body, func) else { continue };
-            if let Some(local_callee) = callee_did.as_local() {
-                deps.push(local_callee);
-            }
-            let canonical = canonical_def_path(tcx, callee_did);
-            let display = tcx.def_path_str(callee_did);
-            if is_linear_op_in_loop_callee(&canonical, &display) {
-                linear_fns.entry(def_id).or_insert(display);
-            }
-        }
-        if !deps.is_empty() {
-            local_deps.insert(def_id, deps);
-        }
-    }
-
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for (&def_id, deps) in &local_deps {
-            if linear_fns.contains_key(&def_id) {
-                continue;
-            }
-            if let Some(underlying) = deps.iter().find_map(|dep| linear_fns.get(dep)).cloned() {
-                linear_fns.insert(def_id, underlying);
-                changed = true;
-            }
-        }
-    }
-    linear_fns
-}
-
-fn scan_quadratic_loops<'tcx>(
-    tcx: TyCtxt<'tcx>,
-    def_id: LocalDefId,
-    caller_name: &str,
-    body: &Body<'tcx>,
-    transitive_linear_scans: &FxHashMap<LocalDefId, String>,
-    out: &mut Vec<QuadraticLoopSite>,
-) {
-    let loop_blocks = compute_natural_loop_blocks(body);
-    if loop_blocks.is_empty() {
-        return;
-    }
-
-    let mut seen = FxHashSet::default();
-    for bb in loop_blocks {
-        let bb_data = &body.basic_blocks[bb];
-        if bb_data.is_cleanup {
-            continue;
-        }
-        let Some(term) = &bb_data.terminator else { continue };
-        let TerminatorKind::Call { func, fn_span, .. } = &term.kind else { continue };
-        let Some(callee_did) = resolve_call_target_did(body, func) else { continue };
-        let canonical = canonical_def_path(tcx, callee_did);
-        let display = tcx.def_path_str(callee_did);
-        let matched_callee = if is_linear_op_in_loop_callee(&canonical, &display) {
-            Some(display)
-        } else if let Some(local_callee) = callee_did.as_local()
-            && let Some(underlying) = transitive_linear_scans.get(&local_callee)
-        {
-            Some(format!("{display} -> {underlying}"))
-        } else {
-            None
-        };
-        if let Some(callee_label) = matched_callee {
-            let span = span_to_source_span(tcx, *fn_span);
-            if seen.insert((callee_label.clone(), span.start_line)) {
-                out.push(QuadraticLoopSite {
-                    caller_def_id: def_id,
-                    caller_name: caller_name.to_owned(),
-                    callee_name: callee_label,
                     span,
                 });
             }
@@ -553,6 +447,8 @@ fn scan_cancel_unsafe_await<'tcx>(
             mut_ref_locals.insert(local);
         }
     }
+    let lent = locals_lent_to_future(tcx, body, &mut_ref_locals);
+    mut_ref_locals.retain(|local| lent.contains(local));
     if mut_ref_locals.is_empty() {
         return;
     }
@@ -648,62 +544,50 @@ fn scan_cancel_unsafe_await<'tcx>(
         }
     }
 
-    // Walk BACKWARD from each reached suspend block (within Unresumed(0)) so only mutations strictly
-    // BEFORE `.await` count—never mutations on the `Poll::Ready` fast path after `.await`!
-    let mut before_span: Option<SourceSpan> = None;
-    let mut yield_span: Option<SourceSpan> = None;
-    'suspend_search: for (susp_bb, susp_sp) in reached_suspends {
+    // The writes on a way to each reached suspend block (within Unresumed(0)), so only those strictly BEFORE the
+    // `.await` count, never one on the `Poll::Ready` fast path after it.
+    let mut befores: Vec<(SourceSpan, SourceSpan)> = Vec::new();
+    for (susp_bb, susp_sp) in reached_suspends {
         let mut back_vis = FxHashSet::default();
-        let mut back_q = VecDeque::new();
+        let mut back_q = VecDeque::from([susp_bb]);
         back_vis.insert(susp_bb);
-        back_q.push_back(susp_bb);
         while let Some(cur) = back_q.pop_front() {
             if let Some(sp) = mutating_bb.get(&cur) {
-                before_span = Some(sp.clone());
-                yield_span = Some(susp_sp);
-                break 'suspend_search;
+                befores.push((sp.clone(), susp_sp.clone()));
             }
             if cur == unresumed_start {
                 continue;
             }
-            if let Some(ps) = preds.get(&cur) {
-                for &p in ps {
-                    if unresumed_reachable.contains(&p) && back_vis.insert(p) {
-                        back_q.push_back(p);
-                    }
+            for &p in preds.get(&cur).into_iter().flatten() {
+                if unresumed_reachable.contains(&p) && back_vis.insert(p) {
+                    back_q.push_back(p);
                 }
             }
         }
     }
 
-    let (Some(before_sp), Some(yield_sp)) = (before_span, yield_span) else {
-        return;
-    };
-
-    // Check Resume(>=3) phase: does any resume arm also mutate user `&mut` state after `.await`?
-    let mut after_span: Option<SourceSpan> = None;
-    let mut r_visited = FxHashSet::default();
-    let mut r_queue = VecDeque::new();
-    for rb in resume_bbs {
-        if r_visited.insert(rb) {
-            r_queue.push_back(rb);
-        }
-    }
+    // The writes after resuming, in any Resume(>=3) arm.
+    let mut afters: Vec<SourceSpan> = Vec::new();
+    let mut r_visited: FxHashSet<BasicBlock> = resume_set;
+    let mut r_queue = VecDeque::from(resume_bbs);
     while let Some(cur) = r_queue.pop_front() {
-        if let Some(sp) = mutating_bb.get(&cur) {
-            after_span = Some(sp.clone());
-            break;
-        }
-        if let Some(nexts) = succs.get(&cur) {
-            for &next in nexts {
-                if r_visited.insert(next) {
-                    r_queue.push_back(next);
-                }
+        afters.extend(mutating_bb.get(&cur).cloned());
+        for &next in succs.get(&cur).into_iter().flatten() {
+            if r_visited.insert(next) {
+                r_queue.push_back(next);
             }
         }
     }
+    befores.sort();
+    afters.sort();
 
-    if let Some(after_sp) = after_span {
+    // One statement on both sides is a loop that adds to a collection: stopped early it holds a part, and all of that
+    // part. Two different writes are what a dropped future can tear apart.
+    let torn = befores.iter().find_map(|(before, suspended)| {
+        let after = afters.iter().find(|after| *after != before)?;
+        Some((before.clone(), suspended.clone(), after.clone()))
+    });
+    if let Some((before_sp, yield_sp, after_sp)) = torn {
         out.push(CancelUnsafeAwaitSite {
             caller_def_id: def_id,
             caller_name: caller_name.to_owned(),
@@ -714,69 +598,75 @@ fn scan_cancel_unsafe_await<'tcx>(
     }
 }
 
-fn compute_natural_loop_blocks(body: &Body<'_>) -> FxHashSet<BasicBlock> {
-    let mut preds: FxHashMap<BasicBlock, Vec<BasicBlock>> = FxHashMap::default();
-    let mut succs: FxHashMap<BasicBlock, Vec<BasicBlock>> = FxHashMap::default();
-    for (bb, data) in body.basic_blocks.iter_enumerated() {
-        if data.is_cleanup {
-            continue;
-        }
-        if let Some(term) = &data.terminator {
-            for succ in term.successors() {
-                if !body.basic_blocks[succ].is_cleanup {
-                    succs.entry(bb).or_default().push(succ);
-                    preds.entry(succ).or_default().push(bb);
-                }
+/// Which of `candidates`, the `&mut` locals of a coroutine, point at something its caller lent it, and so at state that
+/// is still there when the future is dropped. What the future made itself goes with it.
+fn locals_lent_to_future<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    body: &Body<'tcx>,
+    candidates: &FxHashSet<Local>,
+) -> FxHashSet<Local> {
+    // Each local with what it was made from: a place, or the first argument of the call that answered it.
+    let mut made_from: FxHashMap<Local, Vec<Place<'tcx>>> = FxHashMap::default();
+    for data in body.basic_blocks.iter().filter(|data| !data.is_cleanup) {
+        for statement in &data.statements {
+            let StatementKind::Assign(assign) = &statement.kind else { continue };
+            let (target, value) = assign.as_ref();
+            let source = match value {
+                Rvalue::Ref(_, _, place) | Rvalue::RawPtr(_, place) | Rvalue::CopyForDeref(place) => *place,
+                Rvalue::Use(Operand::Copy(place) | Operand::Move(place), _) => *place,
+                _ => continue,
+            };
+            if target.projection.is_empty() {
+                made_from.entry(target.local).or_default().push(source);
             }
+        }
+        let Some(terminator) = &data.terminator else { continue };
+        let TerminatorKind::Call { args, destination, .. } = &terminator.kind else { continue };
+        if let Some(Operand::Copy(place) | Operand::Move(place)) = args.first().map(|arg| &arg.node) {
+            made_from.entry(destination.local).or_default().push(*place);
         }
     }
 
-    // DFS to discover back-edges (u -> v where v is an active ancestor of u).
-    let mut state: FxHashMap<BasicBlock, u8> = FxHashMap::default();
-    let mut back_edges: Vec<(BasicBlock, BasicBlock)> = Vec::new();
-    let mut stack: Vec<(BasicBlock, usize)> = vec![(START_BLOCK, 0)];
-    state.insert(START_BLOCK, 1);
-
-    while let Some((node, idx)) = stack.last_mut() {
-        let cur = *node;
-        let nexts = succs.get(&cur).map_or(&[][..], Vec::as_slice);
-        if *idx < nexts.len() {
-            let next = nexts[*idx];
-            *idx += 1;
-            match state.get(&next).copied().unwrap_or(0) {
-                0 => {
-                    state.insert(next, 1);
-                    stack.push((next, 0));
-                }
-                1 => {
-                    back_edges.push((cur, next));
-                }
-                _ => {}
+    // A place reached through a `&mut` kept in the coroutine itself: a captured argument, or one moved into a local that
+    // lives over an `.await`.
+    let is_through_kept_borrow = |place: &Place<'tcx>| {
+        let mut ty = body.local_decls[place.local].ty;
+        let mut is_in_coroutine = false;
+        for (at, element) in place.projection.iter().enumerate() {
+            let held = Place { local: place.local, projection: tcx.mk_place_elems(&place.projection[..=at]) };
+            is_in_coroutine |= matches!(element, ProjectionElem::Field(..)) && is_coroutine(ty);
+            ty = held.ty(body, tcx).ty;
+            if is_in_coroutine && matches!(ty.kind(), ty::Ref(_, _, ty::Mutability::Mut)) && !is_coroutine(ty) {
+                return true;
             }
-        } else {
-            state.insert(cur, 2);
-            stack.pop();
         }
-    }
+        false
+    };
 
-    let mut loop_blocks = FxHashSet::default();
-    for (latch, header) in back_edges {
-        loop_blocks.insert(header);
-        if loop_blocks.insert(latch) {
-            let mut work = VecDeque::new();
-            work.push_back(latch);
-            while let Some(cur) = work.pop_front() {
-                if let Some(ps) = preds.get(&cur) {
-                    for &p in ps {
-                        if loop_blocks.insert(p) {
-                            work.push_back(p);
-                        }
+    candidates
+        .iter()
+        .copied()
+        .filter(|&candidate| {
+            let mut seen = FxHashSet::default();
+            let mut waiting = vec![candidate];
+            while let Some(local) = waiting.pop() {
+                if !seen.insert(local) {
+                    continue;
+                }
+                for place in made_from.get(&local).into_iter().flatten() {
+                    if is_through_kept_borrow(place) {
+                        return true;
                     }
+                    waiting.push(place.local);
                 }
             }
-        }
-    }
-    loop_blocks
+            false
+        })
+        .collect()
+}
+
+fn is_coroutine(ty: ty::Ty<'_>) -> bool {
+    matches!(ty.peel_refs().kind(), ty::Coroutine(..))
 }
 
 fn is_result_ty<'tcx>(tcx: TyCtxt<'tcx>, ty: rustc_middle::ty::Ty<'tcx>) -> bool {
@@ -816,25 +706,6 @@ fn is_critical_result_callee(canonical: &str, display: &str) -> bool {
                 | "send_timeout"
                 | "shutdown"
         )
-}
-
-fn is_linear_op_in_loop_callee(canonical: &str, display: &str) -> bool {
-    let tail = canonical.rsplit("::").next().unwrap_or(canonical);
-    let is_vec_shift = matches!(tail, "remove" | "insert" | "retain")
-        && (canonical.contains("::vec::") || display.contains("Vec::<") || display.contains("Vec::"));
-    let is_linear_contains = tail == "contains"
-        && (canonical.contains("::slice::")
-            || canonical.contains("::vec::")
-            || display.contains("slice::")
-            || display.contains("[T]>::contains"));
-    let is_collection_clone = tail == "clone"
-        && (display.contains("Vec<")
-            || display.contains("HashMap<")
-            || display.contains("BTreeMap<")
-            || display.contains("HashSet<")
-            || display.contains("BTreeSet<")
-            || display.contains("VecDeque<"));
-    is_vec_shift || is_linear_contains || is_collection_clone
 }
 
 fn collect_operand_local(op: &Operand<'_>, out: &mut FxHashSet<Local>) {
@@ -1006,69 +877,35 @@ fn collect_transitive_sync_fns(tcx: TyCtxt<'_>, body_owners: &[LocalDefId]) -> F
     sync_fns
 }
 
-fn parent_syncs_after_closure(
+/// Whether a function around this closure syncs, in its own body or in another of its closures: a chain such as
+/// `file.and_then(|file| file.sync_all()).and_then(|()| fs::rename(from, to))` syncs in one closure and renames in the
+/// next.
+fn enclosing_function_syncs(
     tcx: TyCtxt<'_>,
     closure_def_id: LocalDefId,
     transitive_sync_fns: &FxHashSet<LocalDefId>,
 ) -> bool {
     let mut current = closure_def_id;
     while tcx.def_kind(current) == DefKind::Closure {
-        let parent_did = tcx.parent(current.to_def_id());
-        if !tcx.is_mir_available(parent_did) {
+        let Some(parent) = tcx.parent(current.to_def_id()).as_local() else {
+            return false;
+        };
+        if !tcx.is_mir_available(parent.to_def_id()) {
             return false;
         }
-        let parent_body = tcx.optimized_mir(parent_did);
-
-        let mut closure_bbs = Vec::new();
-        for (bb, bb_data) in parent_body.basic_blocks.iter_enumerated() {
-            if bb_data.is_cleanup {
-                continue;
-            }
-            for stmt in &bb_data.statements {
-                if let StatementKind::Assign(assign) = &stmt.kind
-                    && let (_, Rvalue::Aggregate(kind, _)) = assign.as_ref()
-                    && let rustc_middle::mir::AggregateKind::Closure(c_did, _) = kind.as_ref()
-                    && *c_did == current.to_def_id()
-                {
-                    closure_bbs.push(bb);
-                }
-            }
+        let body = tcx.optimized_mir(parent.to_def_id());
+        let syncs = body.basic_blocks.iter().filter(|data| !data.is_cleanup).any(|data| {
+            let called = data.terminator.as_ref().and_then(|terminator| match &terminator.kind {
+                TerminatorKind::Call { func, .. } => resolve_call_target_did(body, func),
+                _ => None,
+            });
+            block_constructs_sync_closure(data, transitive_sync_fns)
+                || called.is_some_and(|callee| is_sync_callee(tcx, callee, transitive_sync_fns))
+        });
+        if syncs {
+            return true;
         }
-
-        let mut visited = FxHashSet::default();
-        let mut queue = VecDeque::new();
-        for bb in closure_bbs {
-            if visited.insert(bb) {
-                queue.push_back(bb);
-            }
-        }
-        while let Some(cur) = queue.pop_front() {
-            let bb_data = &parent_body.basic_blocks[cur];
-            if bb_data.is_cleanup {
-                continue;
-            }
-            if block_constructs_sync_closure(bb_data, transitive_sync_fns) {
-                return true;
-            }
-            if let Some(term) = &bb_data.terminator {
-                if let TerminatorKind::Call { func, .. } = &term.kind
-                    && let Some(callee_did) = resolve_call_target_did(parent_body, func)
-                    && is_sync_callee(tcx, callee_did, transitive_sync_fns)
-                {
-                    return true;
-                }
-                for succ in term.successors() {
-                    if !parent_body.basic_blocks[succ].is_cleanup && visited.insert(succ) {
-                        queue.push_back(succ);
-                    }
-                }
-            }
-        }
-
-        let Some(parent_local) = parent_did.as_local() else {
-            break;
-        };
-        current = parent_local;
+        current = parent;
     }
     false
 }
@@ -1109,7 +946,7 @@ fn scan_unsynced_disk_mutations<'tcx>(
 
     if !disk_muts.is_empty()
         && !has_sync
-        && !parent_syncs_after_closure(tcx, def_id, transitive_sync_fns)
+        && !enclosing_function_syncs(tcx, def_id, transitive_sync_fns)
     {
         for (callee_name, span) in disk_muts {
             out.push(UnsyncedDiskSite {

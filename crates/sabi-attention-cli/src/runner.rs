@@ -1,13 +1,14 @@
 //! Compiler, pre-emitted JSON report, and Cargo workspace runners for `sabi-attention`.
 
+use std::collections::BTreeSet;
 use std::env;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{self, Path, PathBuf};
 use std::process::{self, Command};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use sabi_attention::ATTENTION_OUTPUT_FILENAME;
-use sabi_attention::json::report_from_json;
+use sabi_attention::json::{JsonValue, parse_json, report_from_json};
 use sabi_attention::model::AttentionReport;
 
 /// Resolves the `sabi` repository root without relying on hardcoded machine paths.
@@ -170,14 +171,11 @@ pub(crate) fn run_cargo_attention(
     }
     let wrapper = resolve_rustc_wrapper(repo_root, explicit_wrapper)?;
 
-    let run_tmp = make_temp_run_dir("sabi-attention-cargo")?;
-    let reports_dir = run_tmp.join("reports");
-    let target_dir = run_tmp.join("target");
-    fs::create_dir_all(&reports_dir).map_err(|error| format!("failed to create reports dir: {error}"))?;
-    fs::create_dir_all(&target_dir).map_err(|error| format!("failed to create target dir: {error}"))?;
+    let kept = prepare_cargo_dir(manifest_path, &wrapper)?;
+    let reports_dir = kept.join("reports");
 
     let mut cmd = Command::new("cargo");
-    cmd.arg("check").arg("--manifest-path").arg(manifest_path);
+    cmd.args(["check", "--message-format=json-render-diagnostics", "--manifest-path"]).arg(manifest_path);
     for package in packages {
         cmd.arg("-p").arg(package);
     }
@@ -187,26 +185,26 @@ pub(crate) fn run_cargo_attention(
     if all_targets {
         cmd.arg("--all-targets");
     }
-    cmd.env("RUSTC_WRAPPER", &wrapper).env("SABI_ATTENTION_OUT_DIR", &reports_dir).env("CARGO_TARGET_DIR", &target_dir);
+    // The wrapper is one version of the compiler, and reads no other version's libraries, so the toolchain the checked
+    // repository pins does not apply.
+    cmd.env("RUSTUP_TOOLCHAIN", driver_toolchain())
+        .env("RUSTC_WRAPPER", &wrapper)
+        .env("SABI_ATTENTION_OUT_DIR", &reports_dir)
+        .env("CARGO_TARGET_DIR", kept.join("target"));
 
-    let output = cmd.output().map_err(|error| {
-        let _ = fs::remove_dir_all(&run_tmp);
-        format!("failed to execute `cargo check`: {error}")
-    })?;
-
+    let output = cmd.output().map_err(|error| format!("failed to execute `cargo check`: {error}"))?;
     if !output.status.success() {
-        let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
-        let _ = fs::remove_dir_all(&run_tmp);
-        return Err(format!("`cargo check` with sabi-attention-rustc failed:\n{stdout}{stderr}"));
+        return Err(format!("`cargo check` with sabi-attention-rustc failed:\n{stderr}"));
     }
 
+    // Cargo skips what has not changed, whose report is still there from the run that checked it. A report of a crate
+    // that this run does not cover stays out.
+    let covered = checked_crates(&String::from_utf8_lossy(&output.stdout));
     let mut json_files = Vec::new();
-    collect_json_files(&reports_dir, &mut json_files).inspect_err(|_| {
-        let _ = fs::remove_dir_all(&run_tmp);
-    })?;
+    collect_json_files(&reports_dir, &mut json_files)?;
+    json_files.retain(|path| report_crate(path).is_some_and(|name| covered.contains(name)));
     if json_files.is_empty() {
-        let _ = fs::remove_dir_all(&run_tmp);
         return Err(
             "`cargo check` succeeded but `sabi-attention-rustc` emitted 0 reports; refusing to treat missing output as clean"
                 .to_owned(),
@@ -214,17 +212,71 @@ pub(crate) fn run_cargo_attention(
     }
     json_files.sort();
 
-    let mut reports = Vec::with_capacity(json_files.len());
-    for file in json_files {
-        let report = load_single_report(&file).inspect_err(|_| {
-            let _ = fs::remove_dir_all(&run_tmp);
-        })?;
-        reports.push(report);
-    }
+    let reports = json_files.iter().map(|file| load_single_report(file)).collect::<Result<Vec<_>, _>>()?;
+    Ok((reports, manifest_dir(manifest_path)))
+}
 
-    let source_root = manifest_path.parent().unwrap_or_else(|| Path::new(".")).to_path_buf();
-    let _ = fs::remove_dir_all(&run_tmp);
-    Ok((reports, source_root))
+/// The directory a manifest is in, which for a bare `Cargo.toml` is the current one and not the empty path.
+fn manifest_dir(manifest_path: &Path) -> PathBuf {
+    match manifest_path.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir.to_path_buf(),
+        _ => PathBuf::from("."),
+    }
+}
+
+/// The Rust version the wrapper is built from, which `driver/build.sh` takes from the same variable.
+fn driver_toolchain() -> String {
+    env::var("SABI_TOOLCHAIN").ok().filter(|name| !name.trim().is_empty()).unwrap_or_else(|| "1.100.1".to_owned())
+}
+
+/// The directory that keeps a workspace's checked dependencies and its reports from one run to the next, so that a run
+/// checks again only what changed. It is emptied when the wrapper is another build, whose findings may differ.
+fn prepare_cargo_dir(manifest_path: &Path, wrapper: &Path) -> Result<PathBuf, String> {
+    let target = env::var_os("CARGO_TARGET_DIR").filter(|dir| !dir.is_empty()).map_or_else(
+        || manifest_dir(manifest_path).join("target"),
+        PathBuf::from,
+    );
+    let kept = target.join("sabi-attention");
+    let kept = path::absolute(&kept).map_err(|error| format!("failed to locate `{}`: {error}", kept.display()))?;
+
+    let described =
+        fs::metadata(wrapper).map_err(|error| format!("failed to read `{}`: {error}", wrapper.display()))?;
+    let changed_nanos = described
+        .modified()
+        .ok()
+        .and_then(|changed| changed.duration_since(UNIX_EPOCH).ok())
+        .map_or(0, |since| since.as_nanos());
+    let build = format!("{} {} {changed_nanos}\n", wrapper.display(), described.len());
+
+    let stamp = kept.join("wrapper");
+    if fs::read_to_string(&stamp).is_ok_and(|known| known == build) {
+        return Ok(kept);
+    }
+    if kept.exists() {
+        fs::remove_dir_all(&kept).map_err(|error| format!("failed to empty `{}`: {error}", kept.display()))?;
+    }
+    fs::create_dir_all(kept.join("reports"))
+        .and_then(|()| fs::write(&stamp, build))
+        .map_err(|error| format!("failed to prepare `{}`: {error}", kept.display()))?;
+    Ok(kept)
+}
+
+/// The names of the crates Cargo says it checked or found unchanged, from its JSON messages.
+fn checked_crates(messages: &str) -> BTreeSet<String> {
+    messages
+        .lines()
+        .filter_map(|line| parse_json(line).ok())
+        .filter(|message| message.get("reason").and_then(JsonValue::as_str) == Some("compiler-artifact"))
+        .filter_map(|message| {
+            let name = message.get("target")?.get("name")?.as_str()?;
+            Some(name.replace('-', "_"))
+        })
+        .collect()
+}
+
+/// The crate a report file is of: the wrapper adds `-bin` or `-test` to the name of a second target.
+fn report_crate(path: &Path) -> Option<&str> {
+    path.file_stem()?.to_str()?.split('-').next()
 }
 
 fn load_single_report(path: &Path) -> Result<AttentionReport, String> {
@@ -466,6 +518,42 @@ mod tests {
     use sabi_attention::json::report_to_json;
 
     use super::*;
+
+    // Catches a run that reports a crate it did not cover, or loses one because its package is named with a dash.
+    #[test]
+    fn checked_crates_are_those_cargo_names() {
+        let messages = concat!(
+            r#"{"reason":"compiler-artifact","target":{"kind":["lib"],"name":"some-crate"},"fresh":true}"#,
+            "\n",
+            r#"{"reason":"build-script-executed","package_id":"other"}"#,
+            "\n",
+            r#"{"reason":"build-finished","success":true}"#,
+        );
+        let covered = checked_crates(messages);
+
+        assert!(covered.contains(report_crate(Path::new("reports/some_crate-bin.json")).expect("a crate's name")));
+        assert_eq!(covered.len(), 1);
+    }
+
+    // Catches reports of an older build of the detectors being read as this one's.
+    #[test]
+    fn another_wrapper_empties_what_was_kept() {
+        let dir = make_temp_run_dir("sabi-attention-kept").expect("a directory");
+        let wrapper = dir.join("wrapper-binary");
+        fs::write(&wrapper, "one").expect("a wrapper");
+        let manifest = dir.join("Cargo.toml");
+
+        let kept = prepare_cargo_dir(&manifest, &wrapper).expect("prepared");
+        let report = kept.join("reports/some_crate.json");
+        fs::write(&report, "{}").expect("a report");
+        prepare_cargo_dir(&manifest, &wrapper).expect("prepared again");
+        assert!(report.exists());
+
+        fs::write(&wrapper, "another").expect("another wrapper");
+        prepare_cargo_dir(&manifest, &wrapper).expect("prepared for the other");
+        assert!(!report.exists());
+        fs::remove_dir_all(&dir).expect("removed");
+    }
 
     #[test]
     fn load_reports_reads_single_file_and_directory_deterministically() {

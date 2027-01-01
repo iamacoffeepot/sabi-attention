@@ -33,6 +33,17 @@ USAGE:
                         [--taste-profile <path>] [--baseline-profile <path>] [--repo <sabi-root>]
   sabi-attention hook --mode post-invocation|stop|claude-stop --target <target.rs> [--root <dir>]
                       [SCORING OPTIONS]
+  sabi-attention gate <after.json-or-dir> [--before <path>] [--cost-ledger <path>]
+                      [--config <.sabi-attention.toml>] [--taste <path>] [--timeline <path>]
+                      [--label <name>] [--cadence per-edit|per-compile|pre-pr]
+                      [--include-tests] [--fail-on-block]
+  sabi-attention verdict --journal <verdicts.jsonl> --symbol <name> --features <json>
+                         --kind real_catch|noise|taste_only|defer [--taste <path>]
+                         [--repo <name>] [--commit <hash>] [--crate <name>] [--note <text>]
+  sabi-attention retrain --journal <verdicts.jsonl> --out <taste-v2.json>
+                         [--previous <path>] [--force]
+  sabi-attention health <telemetry.jsonl>
+  sabi-attention timeline <timeline.json> [--json]
 
 SCORING OPTIONS:
   --objective-profile <path>   Objective profile JSON (default: <repo>/profiles/objective.json)

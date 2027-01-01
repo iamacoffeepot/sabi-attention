@@ -67,7 +67,8 @@ pub(crate) fn analyze_cohesion(tcx: TyCtxt<'_>) -> CohesionSummary {
 
         let mut leaky = Vec::new();
         for field in &variant.fields {
-            if !field.vis.is_public() {
+            // `pub` inside a private module is no more than visible to the crate.
+            if !field.did.as_local().is_some_and(|field| tcx.effective_visibilities(()).is_reachable(field)) {
                 continue;
             }
             let field_ty = tcx.type_of(field.did).skip_binder();
@@ -336,6 +337,10 @@ fn compute_disjoint_clusters(
     let mut component_methods: BTreeMap<usize, BTreeSet<String>> = BTreeMap::new();
     for &method_id in &active_methods {
         let Some(field_set) = fields_per_method.get(&method_id) else { continue };
+        // A method that reads one field is an accessor, and says nothing about what belongs together.
+        if field_set.len() < 2 {
+            continue;
+        }
         let method_name = tcx.def_path_str(method_id.to_def_id());
         let mut roots = FxHashSet::default();
         for &field_idx in field_set {
@@ -353,7 +358,8 @@ fn compute_disjoint_clusters(
                 .remove(&root)
                 .map(|set| set.into_iter().collect())
                 .unwrap_or_default();
-            if fields.is_empty() || methods.is_empty() {
+            // A responsibility of its own is some state and the methods that work on it.
+            if fields.len() < 2 || methods.len() < 2 {
                 return None;
             }
             fields.sort();

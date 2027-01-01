@@ -5,7 +5,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use sabi_attention::ledger::{FilterOutcome, Ledger, OpenFrame};
-use sabi_attention::model::{AttentionFrame, AttentionReport};
+use sabi_attention::model::{AttentionFrame, AttentionReport, FrameRole};
 use sabi_scorer::train::update_from_outcome;
 use sabi_scorer::{AttentionProfile, FeatureVector, ReviewOutcome, default_objective, default_taste_strict_actor};
 
@@ -40,7 +40,24 @@ pub(crate) struct DualHeadConfig {
     pub min_objective: u8,
     pub min_taste: u8,
     pub top: usize,
-    pub changed_files: Vec<String>,
+    pub scope: ReviewScope,
+}
+
+/// Which frames a review is about.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ReviewScope {
+    Everything,
+    /// Only those touching these paths or `path:start-end` hunks. None at all when nothing changed.
+    Changed(Vec<String>),
+}
+
+impl ReviewScope {
+    fn covers(&self, frame: &AttentionFrame) -> bool {
+        match self {
+            Self::Everything => true,
+            Self::Changed(files) => frame_touches_any_file(frame, files),
+        }
+    }
 }
 
 /// Per-crate analysis metadata aggregated across one or more reports.
@@ -287,7 +304,7 @@ pub(crate) fn score_reports(
         });
 
         for frame in &report.frames {
-            if !config.changed_files.is_empty() && !frame_touches_any_file(frame, &config.changed_files) {
+            if !config.scope.covers(frame) {
                 outside_diff += 1;
                 continue;
             }
@@ -339,15 +356,18 @@ pub(crate) fn score_reports(
         right
             .objective_hit
             .cmp(&left.objective_hit)
+            // What a fix closes comes before what only asks for a reviewer's eye, such as an `unsafe` block.
+            .then_with(|| is_defect(right).cmp(&is_defect(left)))
             .then_with(|| right.effective_score().cmp(&left.effective_score()))
             .then_with(|| right.objective_score.cmp(&left.objective_score))
             .then_with(|| right.taste_score.cmp(&left.taste_score))
-            .then_with(|| left.crate_name.cmp(&right.crate_name))
+            // Scores stop at 100, so what lies behind them ranks the frames that reach it, before any name does.
             .then_with(|| {
                 let r_logit = right.objective_logit.max(right.taste_logit);
                 let l_logit = left.objective_logit.max(left.taste_logit);
                 r_logit.total_cmp(&l_logit)
             })
+            .then_with(|| left.crate_name.cmp(&right.crate_name))
             .then_with(|| left.frame.frame_id.cmp(&right.frame.frame_id))
     });
 
@@ -367,6 +387,10 @@ pub(crate) fn score_reports(
         budget_omitted,
         outside_diff,
     }
+}
+
+fn is_defect(scored: &ScoredFrame) -> bool {
+    scored.frame.role() == FrameRole::Defect
 }
 
 /// Parses a feature specification (inline JSON object or path to a JSON file).
@@ -589,7 +613,7 @@ mod tests {
             &objective,
             &taste,
             &Ledger::default(),
-            DualHeadConfig { min_objective: 50, min_taste: 70, top: 3, changed_files: Vec::new() },
+            DualHeadConfig { min_objective: 50, min_taste: 70, top: 3, scope: ReviewScope::Everything },
         );
 
         assert_eq!(outcome.below_threshold, 1);
@@ -621,7 +645,7 @@ mod tests {
             reason: "verified off hot path".to_owned(),
         });
 
-        let config = DualHeadConfig { min_objective: 50, min_taste: 70, top: 3, changed_files: Vec::new() };
+        let config = DualHeadConfig { min_objective: 50, min_taste: 70, top: 3, scope: ReviewScope::Everything };
         let discharged = score_reports(slice::from_ref(&report), &objective, &taste, &ledger, config.clone());
         assert!(discharged.open.is_empty());
         assert_eq!(discharged.discharged_valid, 1);
@@ -714,7 +738,7 @@ mod tests {
                 min_objective: 50,
                 min_taste: 70,
                 top: 3,
-                changed_files: vec!["crates/app/src/executor.rs".to_owned()],
+                scope: ReviewScope::Changed(vec!["crates/app/src/executor.rs".to_owned()]),
             },
         );
         assert_eq!(outcome.outside_diff, 1);
@@ -785,7 +809,7 @@ mod tests {
                 min_objective: 50,
                 min_taste: 70,
                 top: 3,
-                changed_files: vec!["crates/app/src/sync.rs:42-50".to_owned()],
+                scope: ReviewScope::Changed(vec!["crates/app/src/sync.rs:42-50".to_owned()]),
             },
         );
         assert_eq!(outcome.outside_diff, 2);

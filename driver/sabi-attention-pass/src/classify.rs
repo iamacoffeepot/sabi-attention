@@ -83,7 +83,8 @@ pub(crate) struct AdtInventory {
 /// Classification of a MIR call target.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CalleeClass {
-    /// Acquires a lock or interior-mutability borrow (`Mutex::lock`, `RwLock::read/write`, `RefCell::borrow`).
+    /// Acquires a lock (`Mutex::lock`, `RwLock::read/write`). A `RefCell` borrow is none: it belongs to one thread,
+    /// so nothing waits for it.
     LockAcquire,
     /// Explicitly drops or unwraps/derefs a guard (noise inside critical-section call lists).
     GuardInternal,
@@ -91,7 +92,8 @@ pub(crate) enum CalleeClass {
     BlockingOrIo,
     /// Spawns OS threads or submits to an implicit global pool.
     ThreadOrPoolSpawn,
-    /// Call into an external crate outside standard pure in-memory data structures.
+    /// Call into another crate that is not known to block. It is no finding by itself: `blocking::Blocking` says
+    /// whether it reaches a blocking operation.
     ExternalCall,
     /// Fast, pure in-memory standard library operation (`HashMap`, `BTreeMap`, `Vec`, atomics, `Option`, etc.).
     ShortInMemory,
@@ -114,12 +116,16 @@ pub(crate) fn scan_local_adts(tcx: TyCtxt<'_>) -> AdtInventory {
         let adt_name = tcx.def_path_str(local_def_id.to_def_id());
         let span = span_to_source_span(tcx, tcx.def_span(local_def_id.to_def_id()));
 
-        let mut sync_fields = Vec::new();
+        let mut sync_by_variant: Vec<Vec<SyncFieldInfo>> = Vec::new();
         let mut has_queue_field = false;
         let mut has_map_field = false;
         let mut has_state_field = false;
+        let mut has_work_field = false;
 
-        for field in adt_def.all_fields() {
+        for (variant, field) in
+            adt_def.variants().iter().enumerate().flat_map(|(at, held)| held.fields.iter().map(move |field| (at, field)))
+        {
+            sync_by_variant.resize_with(variant + 1, Vec::new);
             let field_ty = tcx.type_of(field.did).skip_binder();
             let field_name = field.name.as_str().to_owned();
             let field_ty_str = format!("{field_ty}");
@@ -127,6 +133,9 @@ pub(crate) fn scan_local_adts(tcx: TyCtxt<'_>) -> AdtInventory {
 
             if contains_type_name(tcx, field_ty, &["VecDeque"]) {
                 has_queue_field = true;
+            }
+            if wakes_or_runs_work(tcx, field_ty, &field_ty_str) {
+                has_work_field = true;
             }
             if contains_type_name(tcx, field_ty, &["HashMap", "BTreeMap"]) {
                 has_map_field = true;
@@ -143,7 +152,7 @@ pub(crate) fn scan_local_adts(tcx: TyCtxt<'_>) -> AdtInventory {
                 let inner_profile = inner
                     .map(|inner_ty| classify_inner_type(tcx, inner_ty, 0))
                     .unwrap_or(InnerProfile::PlainData);
-                sync_fields.push(SyncFieldInfo {
+                sync_by_variant[variant].push(SyncFieldInfo {
                     field_name,
                     field_ty: field_ty_str,
                     primitive,
@@ -153,6 +162,12 @@ pub(crate) fn scan_local_adts(tcx: TyCtxt<'_>) -> AdtInventory {
                 });
             }
         }
+
+        // A value is one variant at a time, so an enum holds as many locks as the variant with the most.
+        let sync_fields = sync_by_variant.into_iter().rev().max_by_key(Vec::len).unwrap_or_default();
+        // A queue beside a map is how any state machine keeps its work. It is a scheduler once it also runs the work or
+        // wakes who waits for it.
+        let has_queue_field = has_queue_field && has_work_field;
 
         if !sync_fields.is_empty() || (has_queue_field && (has_map_field || has_state_field)) {
             by_def_id.insert(
@@ -250,8 +265,13 @@ fn matches_guard_path(path: &str) -> bool {
     )
 }
 
-/// Classifies a resolved callee `DefId` into its critical-section behavior category.
-pub(crate) fn classify_callee(tcx: TyCtxt<'_>, callee_def_id: DefId) -> CalleeClass {
+/// Classifies a resolved callee `DefId` into its critical-section behavior category. `receiver` is the type a trait
+/// method is called on, where the call names one: writing to a `Vec<u8>` is not I/O.
+pub(crate) fn classify_callee<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    callee_def_id: DefId,
+    receiver: Option<Ty<'tcx>>,
+) -> CalleeClass {
     let canonical = canonical_def_path(tcx, callee_def_id);
     let display = tcx.def_path_str(callee_def_id);
     let krate = tcx.crate_name(callee_def_id.krate).as_str().to_owned();
@@ -259,6 +279,11 @@ pub(crate) fn classify_callee(tcx: TyCtxt<'_>, callee_def_id: DefId) -> CalleeCl
 
     if is_lock_acquire_path(&display) {
         return CalleeClass::LockAcquire;
+    }
+
+    // A function of this crate is what its own body does, whatever its module is called.
+    if callee_def_id.is_local() {
+        return CalleeClass::LocalFunction;
     }
 
     if is_thread_spawn_path(&canonical) || is_thread_spawn_path(&display) {
@@ -269,23 +294,24 @@ pub(crate) fn classify_callee(tcx: TyCtxt<'_>, callee_def_id: DefId) -> CalleeCl
         return CalleeClass::GuardInternal;
     }
 
-    if is_non_blocking_sync_or_error_path(&canonical, &display, tail) {
-        return CalleeClass::ShortInMemory;
-    }
-
-    if is_blocking_or_io_path(&canonical) || is_blocking_or_io_path(&display) {
+    if is_blocking_call(&krate, &display) && !receiver.is_some_and(|ty| is_in_memory_io(tcx, ty)) {
         return CalleeClass::BlockingOrIo;
     }
 
-    if callee_def_id.is_local() {
-        return CalleeClass::LocalFunction;
-    }
-
-    if matches!(krate.as_str(), "core" | "alloc") || is_short_in_memory_std_path(&canonical) {
+    if matches!(krate.as_str(), "core" | "alloc" | "std") {
         return CalleeClass::ShortInMemory;
     }
 
     CalleeClass::ExternalCall
+}
+
+/// The type a call's trait method is called on, when the callee is a trait's method.
+pub(crate) fn call_receiver<'tcx>(tcx: TyCtxt<'tcx>, callee: Ty<'tcx>) -> Option<Ty<'tcx>> {
+    let ty::FnDef(def_id, args) = callee.kind() else {
+        return None;
+    };
+    tcx.trait_of_assoc(*def_id)?;
+    args.skip_binder().types().next()
 }
 
 /// Checks whether a callee represents an `Iterator` or collection linear/super-linear loop.
@@ -342,8 +368,6 @@ pub(crate) fn is_iterator_loop_callee(canonical: &str, display: &str, tail: &str
             "min_by_key"
                 | "max_by_key"
                 | "find"
-                | "iter"
-                | "iter_mut"
                 | "collect"
                 | "sort"
                 | "sort_by"
@@ -355,7 +379,6 @@ pub(crate) fn is_iterator_loop_callee(canonical: &str, display: &str, tail: &str
                 | "dedup"
                 | "dedup_by"
                 | "dedup_by_key"
-                | "drain"
         );
     }
 
@@ -423,26 +446,12 @@ pub(crate) fn is_alloc_callee(canonical: &str, display: &str, tail: &str) -> boo
 fn is_lock_acquire_path(path: &str) -> bool {
     (path.contains("Mutex") && matches_suffix(path, &["::lock", "::try_lock"]))
         || (path.contains("RwLock") && matches_suffix(path, &["::read", "::write", "::try_read", "::try_write"]))
-        || (path.contains("RefCell")
-            && matches_suffix(path, &["::borrow", "::borrow_mut", "::try_borrow", "::try_borrow_mut"]))
 }
 
 fn is_thread_spawn_path(path: &str) -> bool {
     (path.contains("thread::") && matches_suffix(path, &["::spawn", "::spawn_scoped"]))
         || path.contains("rayon::")
         || path.contains("ThreadPool")
-}
-
-fn is_non_blocking_sync_or_error_path(canonical: &str, display: &str, tail: &str) -> bool {
-    if (canonical.contains("condvar") || display.contains("Condvar"))
-        && matches!(tail, "notify_one" | "notify_all")
-    {
-        return true;
-    }
-    if canonical.contains("::io::error::") {
-        return true;
-    }
-    false
 }
 
 fn is_guard_internal_path(path: &str, display: &str, krate: &str, tail: &str) -> bool {
@@ -478,130 +487,175 @@ fn is_guard_internal_path(path: &str, display: &str, krate: &str, tail: &str) ->
     false
 }
 
-fn is_blocking_or_io_path(path: &str) -> bool {
-    if path.contains("::io::error::") {
-        return false;
+/// Whether a function of another crate blocks the thread it is called on: it waits for the disk, the network, another
+/// thread or another process. `display` is its path as rustc prints it (`std::fs::File::open`).
+///
+/// It names operations and not modules, because most of `std::process`, `std::io` and `std::net` blocks nothing:
+/// `Command::arg` fills a struct and `Cursor::new` wraps a value.
+fn is_blocking_call(krate: &str, display: &str) -> bool {
+    let mut parts = display.rsplit("::");
+    let tail = parts.next().unwrap_or(display);
+    let owner = parts.find(|part| !part.starts_with('<')).unwrap_or("");
+
+    if krate == "rusqlite" {
+        return matches!(tail, "open" | "open_with_flags" | "execute" | "execute_batch" | "execute_named")
+            || matches!(tail, "query" | "query_row" | "query_map" | "query_and_then" | "commit" | "pragma_update");
     }
-    path.contains("::fs::")
-        || path.contains("::io::")
-        || path.contains("::net::")
-        || path.contains("::process::")
-        || path.contains("thread::sleep")
-        || path.contains("thread::park")
-        || (path.contains("JoinHandle") && path.contains("join"))
-        || (path.contains("Condvar") && path.contains("wait"))
-        || (path.contains("Barrier") && path.contains("wait"))
-        || (path.contains("Receiver") && path.contains("recv"))
+    if !matches!(krate, "std" | "alloc" | "core") {
+        // An async runtime's `recv` only makes a future.
+        let waits_on_channel = owner == "Receiver" && matches!(tail, "recv" | "recv_timeout" | "recv_deadline");
+        let is_async = matches!(krate, "tokio" | "async_channel") || krate.starts_with("futures");
+        return display.contains("::blocking::")
+            || matches!(tail, "block_on" | "blocking_recv" | "blocking_send" | "blocking_lock" | "blocking_read")
+            || (waits_on_channel && !is_async);
+    }
+
+    match owner {
+        "fs" => !matches!(tail, "options"),
+        "File" => !matches!(tail, "options" | "into_std" | "from_std"),
+        "OpenOptions" => tail == "open",
+        "DirBuilder" => tail == "create",
+        "DirEntry" => matches!(tail, "metadata" | "file_type"),
+        "Path" => {
+            matches!(tail, "exists" | "try_exists" | "is_file" | "is_dir" | "is_symlink" | "canonicalize")
+                || matches!(tail, "metadata" | "symlink_metadata" | "read_dir" | "read_link")
+        }
+        "io" => matches!(tail, "copy" | "read_to_string" | "_print" | "_eprint"),
+        "Read" | "BufRead" | "Stdin" => {
+            tail.starts_with("read") || matches!(tail, "fill_buf" | "skip_until" | "has_data_left")
+        }
+        "Write" => display.contains("io::") && (tail.starts_with("write") || tail == "flush"),
+        "Seek" => matches!(tail, "seek" | "rewind" | "stream_position" | "stream_len"),
+        "TcpStream" | "TcpListener" | "UdpSocket" | "UnixStream" | "UnixListener" | "UnixDatagram" => {
+            tail.starts_with("connect")
+                || tail.starts_with("recv")
+                || tail.starts_with("send")
+                || matches!(tail, "accept" | "bind" | "peek" | "peek_from")
+        }
+        "ToSocketAddrs" => tail == "to_socket_addrs",
+        "Command" => matches!(tail, "spawn" | "output" | "status" | "exec"),
+        "Child" => matches!(tail, "wait" | "wait_with_output"),
+        "thread" => matches!(tail, "sleep" | "sleep_until" | "park" | "park_timeout" | "scope"),
+        "JoinHandle" | "ScopedJoinHandle" => tail == "join",
+        "Condvar" | "Barrier" => tail.starts_with("wait"),
+        "Receiver" => matches!(tail, "recv" | "recv_timeout" | "recv_deadline"),
+        "SyncSender" => tail == "send",
+        _ => false,
+    }
 }
 
-fn is_short_in_memory_std_path(path: &str) -> bool {
-    path.starts_with("std::collections::")
-        || path.starts_with("std::hash::")
-        || path.starts_with("std::sync::atomic::")
-        || path.starts_with("std::sync::arc::")
-        || path.starts_with("std::mem::")
-        || path.starts_with("std::ptr::")
-        || path.starts_with("std::cmp::")
-        || path.starts_with("std::ops::")
-        || path.starts_with("std::option::")
-        || path.starts_with("std::result::")
-        || path.starts_with("std::vec::")
-        || path.starts_with("std::string::")
-        || path.starts_with("std::boxed::")
-        || path.starts_with("std::slice::")
-        || path.starts_with("std::fmt::")
-        || path.starts_with("std::time::")
+/// Whether reading from or writing to `ty` stays in memory.
+fn is_in_memory_io<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> bool {
+    match ty.peel_refs().kind() {
+        ty::Slice(_) | ty::Array(..) => true,
+        ty::Adt(adt_def, args) => {
+            let path = tcx.def_path_str(adt_def.did());
+            let tail = path.rsplit("::").next().unwrap_or(path.as_str());
+            match tail {
+                "Vec" | "VecDeque" | "String" | "Cursor" | "Sink" | "Empty" | "Repeat" => true,
+                // These do what the reader or writer inside them does.
+                "BufReader" | "BufWriter" | "LineWriter" | "Take" | "Chain" | "Box" => {
+                    args.types().next().is_some_and(|inner| is_in_memory_io(tcx, inner))
+                }
+                _ => false,
+            }
+        }
+        _ => false,
+    }
+}
+
+/// Whether a field runs work or wakes who waits for it: a waker, a condition variable, a thread, or a boxed closure or
+/// future.
+fn wakes_or_runs_work<'tcx>(tcx: TyCtxt<'tcx>, field_ty: Ty<'tcx>, written: &str) -> bool {
+    contains_type_name(tcx, field_ty, &["Condvar", "Waker", "JoinHandle", "Barrier", "Thread", "Notify", "Semaphore"])
+        || (written.contains("dyn ") && (written.contains("Fn") || written.contains("Future")))
 }
 
 fn matches_suffix(path: &str, suffixes: &[&str]) -> bool {
     suffixes.iter().any(|suffix| path.ends_with(suffix))
 }
 
-/// Checks whether dropping a value of type `ty` while holding a lock is non-trivial.
+/// Checks whether dropping a value of type `ty` while holding a lock runs code that someone wrote: a `Drop` of this
+/// crate or of a dependency, or whatever a boxed trait object does. Freeing the memory of plain data is no finding.
 pub(crate) fn is_non_trivial_drop<'tcx>(tcx: TyCtxt<'tcx>, typing_env: TypingEnv<'tcx>, ty: Ty<'tcx>) -> bool {
     if is_lock_guard_ty(tcx, ty) || is_owned_guard_wrapper_ty(tcx, ty) {
         return false;
     }
-    if !ty.needs_drop(tcx, typing_env) {
-        return false;
-    }
-    let path = match ty.kind() {
-        ty::Adt(adt_def, _) => tcx.def_path_str(adt_def.did()),
-        _ => return false,
-    };
-    if path.contains("PoisonError") || path.contains("TryLockError") || path.contains("LockResult") {
-        return false;
-    }
-    true
+    ty.needs_drop(tcx, typing_env) && runs_written_drop(tcx, ty, 0, &mut FxHashSet::default())
 }
 
-/// Recursively inspects a field type (including nested wrapper structs up to depth 2) to detect
-/// any embedded synchronization or interior-mutability primitive.
+fn runs_written_drop<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>, depth: usize, visited: &mut FxHashSet<Ty<'tcx>>) -> bool {
+    if depth > 6 || !visited.insert(ty) {
+        return false;
+    }
+    match ty.kind() {
+        ty::Dynamic(..) => true,
+        ty::Tuple(elems) => elems.iter().any(|elem| runs_written_drop(tcx, elem, depth + 1, visited)),
+        ty::Array(elem, _) | ty::Slice(elem) => runs_written_drop(tcx, *elem, depth + 1, visited),
+        ty::Adt(adt_def, _) if adt_def.is_manually_drop() || adt_def.is_phantom_data() => false,
+        ty::Adt(adt_def, args) if is_standard_library(tcx, adt_def.did()) => {
+            args.types().any(|arg| runs_written_drop(tcx, arg, depth + 1, visited))
+        }
+        ty::Adt(adt_def, args) => {
+            adt_def.has_dtor(tcx)
+                || adt_def
+                    .all_fields()
+                    .any(|field| runs_written_drop(tcx, field.ty(tcx, args).skip_norm_wip(), depth + 1, visited))
+        }
+        _ => false,
+    }
+}
+
+fn is_standard_library(tcx: TyCtxt<'_>, def_id: DefId) -> bool {
+    matches!(tcx.crate_name(def_id.krate).as_str(), "core" | "alloc" | "std")
+}
+
+/// Finds the synchronization or interior-mutability primitive a field holds.
+///
+/// It looks inside the standard library's containers (`Arc<Mutex<T>>`) and through newtypes, which are the lock under
+/// another name. It does not look inside any other type: a lock there is that type's own matter, reported on that type
+/// when it is this crate's, and no concern of who merely holds a `wgpu::Buffer`.
 pub(crate) fn find_sync_primitive<'tcx>(
     tcx: TyCtxt<'tcx>,
     ty: Ty<'tcx>,
     depth: usize,
 ) -> Option<(SyncPrimitive, Option<Ty<'tcx>>)> {
-    let mut visited = FxHashSet::default();
-    find_sync_primitive_inner(tcx, ty, depth, 0, &mut visited)
-}
-
-fn find_sync_primitive_inner<'tcx>(
-    tcx: TyCtxt<'tcx>,
-    ty: Ty<'tcx>,
-    depth: usize,
-    adt_field_depth: usize,
-    visited: &mut FxHashSet<DefId>,
-) -> Option<(SyncPrimitive, Option<Ty<'tcx>>)> {
     if depth > 6 {
         return None;
     }
     match ty.kind() {
+        ty::Adt(adt_def, _) if adt_def.is_phantom_data() => None,
         ty::Adt(adt_def, args) => {
             let path = tcx.def_path_str(adt_def.did());
-            if let Some(prim) = match_sync_adt_path(&path) {
-                let inner = args.types().next();
-                return Some((prim, inner));
+            if let Some(primitive) = match_sync_adt_path(&path) {
+                return Some((primitive, args.types().next()));
             }
-            for arg_ty in args.types() {
-                if let Some(found) = find_sync_primitive_inner(tcx, arg_ty, depth + 1, adt_field_depth, visited) {
-                    return Some(found);
-                }
+            if is_standard_library(tcx, adt_def.did()) {
+                return args.types().find_map(|arg| find_sync_primitive(tcx, arg, depth + 1));
             }
-            // Pierce user/dependency newtype/wrapper structs up to 2 levels deep so cross-crate
-            // wrapped locks are still surfaced on the owning struct.
-            let krate = tcx.crate_name(adt_def.did().krate);
-            let krate_str = krate.as_str();
-            if adt_field_depth < 2
-                && !matches!(krate_str, "core" | "alloc" | "std")
-                && adt_def.is_struct()
-                && visited.insert(adt_def.did())
-            {
-                for field in adt_def.all_fields() {
-                    let inner_field_ty = tcx.type_of(field.did).skip_binder();
-                    if let Some(found) =
-                        find_sync_primitive_inner(tcx, inner_field_ty, depth + 1, adt_field_depth + 1, visited)
-                        && found.0.is_blocking_lock()
-                    {
-                        return Some(found);
-                    }
-                }
-            }
-            None
+            let held = newtype_field(tcx, ty)?;
+            find_sync_primitive(tcx, held, depth + 1).filter(|(primitive, _)| primitive.is_blocking_lock())
         }
-        ty::Ref(_, inner, _) | ty::Slice(inner) | ty::Array(inner, _) => {
-            find_sync_primitive_inner(tcx, *inner, depth + 1, adt_field_depth, visited)
-        }
-        ty::Tuple(elems) => {
-            for elem in elems.iter() {
-                if let Some(found) = find_sync_primitive_inner(tcx, elem, depth + 1, adt_field_depth, visited) {
-                    return Some(found);
-                }
-            }
-            None
-        }
+        ty::Ref(_, inner, _) | ty::Slice(inner) | ty::Array(inner, _) => find_sync_primitive(tcx, *inner, depth + 1),
+        ty::Tuple(elems) => elems.iter().find_map(|elem| find_sync_primitive(tcx, elem, depth + 1)),
         _ => None,
     }
+}
+
+/// The type of the one field of a newtype, markers aside.
+fn newtype_field<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Option<Ty<'tcx>> {
+    let ty::Adt(adt_def, args) = ty.kind() else {
+        return None;
+    };
+    if !adt_def.is_struct() {
+        return None;
+    }
+    let mut fields = adt_def
+        .all_fields()
+        .map(|field| field.ty(tcx, args).skip_norm_wip())
+        .filter(|held| !held.ty_adt_def().is_some_and(|marker| marker.is_phantom_data()));
+    let held = fields.next()?;
+    fields.next().is_none().then_some(held)
 }
 
 fn match_sync_adt_path(path: &str) -> Option<SyncPrimitive> {

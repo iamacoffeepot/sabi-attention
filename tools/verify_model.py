@@ -424,9 +424,34 @@ pub fn touch(u1: U1, u2: U2, u3: U3, u4: U4, u5: U5, u6: U6) -> usize {
 ]
 
 
+# The native wrapper to compile with in place of `sabi-attention check`, when `--native` names one.
+NATIVE_WRAPPER: Path | None = None
+NATIVE_TOOLCHAIN = os.environ.get("SABI_TOOLCHAIN", "1.100.1")
+
+
+def run_native_check(fpath: Path, label: str) -> dict:
+    """Compiles one file with the native wrapper and reads the raw report: the same pass, in a fraction of a second."""
+    out_dir = fpath.parent / f"{label}-out"
+    rustc = subprocess.run(
+        ["rustup", "which", "--toolchain", NATIVE_TOOLCHAIN, "rustc"], capture_output=True, text=True, check=True
+    ).stdout.strip()
+    proc = subprocess.run(
+        [str(NATIVE_WRAPPER), rustc, str(fpath), "--crate-name", "case", "--crate-type", "lib"]
+        + ["--edition", "2024", "--emit", "metadata", "--out-dir", str(out_dir)],
+        env={**os.environ, "SABI_ATTENTION_OUT_DIR": str(out_dir), "SABI_ATTENTION_PRIMARY_ONLY": "0"},
+        capture_output=True,
+        text=True,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(f"sabi-attention-rustc failed on {label}: {proc.stderr.strip()}")
+    return json.loads((out_dir / "case.json").read_text())
+
+
 def run_sabi_check(src_code: str, tmpdir: Path, label: str) -> dict:
     fpath = tmpdir / f"{label}.rs"
     fpath.write_text(src_code)
+    if NATIVE_WRAPPER is not None:
+        return run_native_check(fpath, label)
     proc = subprocess.run(
         [
             str(SABI_BIN),
@@ -451,6 +476,253 @@ def run_sabi_check(src_code: str, tmpdir: Path, label: str) -> dict:
     return json.loads(proc.stdout)
 
 
+# Code that is fine, and that the pass once reported. Each names the fact it must not raise.
+CLEAN_CASES = [
+    {
+        "name": "pure_call_under_lock",
+        "fact": "lock_across_blocking_or_external",
+        "code": """
+use std::process::Command;
+use std::sync::Mutex;
+pub struct Plan { commands: Mutex<Vec<Command>> }
+impl Plan {
+    pub fn add(&self, name: &str) {
+        let mut commands = self.commands.lock().unwrap();
+        let mut command = Command::new(name);
+        command.arg("--version");
+        commands.push(command);
+    }
+}
+""",
+    },
+    {
+        "name": "write_to_memory_under_lock",
+        "fact": "lock_across_blocking_or_external",
+        "code": """
+use std::io::Write;
+use std::sync::Mutex;
+pub struct Log { bytes: Mutex<Vec<u8>> }
+impl Log {
+    pub fn note(&self, line: &[u8]) {
+        let mut bytes = self.bytes.lock().unwrap();
+        let _ = bytes.write_all(line);
+    }
+}
+""",
+    },
+    {
+        "name": "refcell_is_no_lock",
+        "fact": "loop_under_lock",
+        "code": """
+use std::cell::RefCell;
+pub struct Seen { names: RefCell<Vec<String>> }
+impl Seen {
+    pub fn has(&self, name: &str) -> bool { self.names.borrow().iter().any(|other| other == name) }
+}
+""",
+    },
+    {
+        "name": "condvar_lets_go_of_its_lock",
+        "fact": "lock_across_blocking_or_external",
+        "code": """
+use std::sync::{Condvar, Mutex, PoisonError};
+pub struct Queue { jobs: Mutex<Vec<u64>>, filled: Condvar }
+impl Queue {
+    pub fn next(&self) -> u64 {
+        let mut jobs = self.jobs.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            if let Some(job) = jobs.pop() { return job; }
+            jobs = self.filled.wait(jobs).unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+}
+""",
+    },
+    {
+        "name": "one_variant_at_a_time",
+        "fact": "coupled_sync_fields",
+        "code": """
+use std::sync::{Arc, Mutex};
+pub enum Asked { Read(Arc<Mutex<u8>>), Write(Arc<Mutex<u16>>), Stat(Arc<Mutex<u32>>) }
+""",
+    },
+    {
+        "name": "scan_of_the_loop_s_own_row",
+        "fact": "quadratic_loop_op",
+        "code": """
+pub fn rows_with(rows: &[Vec<u64>], wanted: u64) -> usize {
+    let mut count = 0;
+    for row in rows {
+        if row.contains(&wanted) { count += 1; }
+    }
+    count
+}
+""",
+    },
+    {
+        "name": "scan_of_an_array",
+        "fact": "quadratic_loop_op",
+        "code": """
+pub fn vowels(text: &str) -> usize {
+    let mut count = 0;
+    for letter in text.chars() {
+        if ['a', 'e', 'i', 'o', 'u'].contains(&letter) { count += 1; }
+    }
+    count
+}
+""",
+    },
+    {
+        "name": "sync_in_the_closure_before",
+        "fact": "unsynced_disk_mutation",
+        "code": """
+use std::fs::{self, File};
+use std::io::{self, Write};
+use std::path::Path;
+pub fn replace(from: &Path, to: &Path, bytes: &[u8]) -> io::Result<()> {
+    File::create(from)
+        .and_then(|mut file| file.write_all(bytes).and_then(|()| file.sync_all()))
+        .and_then(|()| fs::rename(from, to))
+}
+""",
+    },
+    {
+        "name": "future_s_own_state",
+        "fact": "mutation_across_await",
+        "code": """
+pub async fn wait() {}
+pub async fn walk(names: Vec<String>) -> Vec<String> {
+    let mut done = Vec::new();
+    let mut left = names;
+    done.push(String::new());
+    wait().await;
+    left.clear();
+    done.extend(left);
+    done
+}
+""",
+    },
+    {
+        "name": "map_filled_by_one_function",
+        "fact": "unbounded_collection",
+        "code": """
+use std::collections::BTreeMap;
+struct Count { by_word: BTreeMap<String, u64> }
+impl Count {
+    fn add(&mut self, word: &str) { *self.by_word.entry(word.to_owned()).or_default() += 1; }
+}
+pub fn most_used(text: &str) -> Option<String> {
+    let mut count = Count { by_word: BTreeMap::new() };
+    for word in text.split(' ') { count.add(word); }
+    count.by_word.into_iter().max_by_key(|(_, uses)| *uses).map(|(word, _)| word)
+}
+""",
+    },
+    {
+        "name": "parent_and_child_modules",
+        "fact": "cyclic_dependency",
+        "code": """
+pub struct Limits { pub most: usize }
+pub mod reader {
+    pub struct Reader { pub limits: super::Limits }
+}
+pub fn open() -> reader::Reader { reader::Reader { limits: Limits { most: 8 } } }
+""",
+    },
+    {
+        "name": "accessors_are_no_clusters",
+        "fact": "disjoint_field_clusters",
+        "code": """
+pub struct Entry { name: String, size: u64, hash: u64 }
+impl Entry {
+    pub fn name(&self) -> &str { &self.name }
+    pub fn size(&self) -> u64 { self.size }
+    pub fn hash(&self) -> u64 { self.hash }
+}
+""",
+    },
+]
+
+# Faults the pass once missed.
+CAUGHT_CASES = [
+    {
+        "name": "lock_through_helper",
+        "fact": "lock_across_blocking_or_external",
+        "code": """
+use std::process::Child;
+use std::sync::{Mutex, MutexGuard, PoisonError};
+pub struct Kept { state: Mutex<u64> }
+impl Kept {
+    fn state(&self) -> MutexGuard<'_, u64> { self.state.lock().unwrap_or_else(PoisonError::into_inner) }
+    pub fn reap(&self, child: &mut Child) {
+        let mut state = self.state();
+        let _ = child.wait();
+        *state += 1;
+    }
+}
+""",
+    },
+    {
+        "name": "torn_state_of_the_caller",
+        "fact": "mutation_across_await",
+        "code": """
+pub async fn wait() {}
+pub struct Counter { started: u64, done: u64 }
+impl Counter {
+    pub async fn run(&mut self) {
+        self.started += 1;
+        wait().await;
+        self.done += 1;
+    }
+}
+""",
+    },
+    {
+        "name": "service_that_only_grows",
+        "fact": "unbounded_collection",
+        "code": """
+use std::collections::BTreeMap;
+pub struct Cache { by_name: BTreeMap<String, Vec<u8>> }
+impl Cache {
+    pub fn keep(&mut self, name: String, bytes: Vec<u8>) { self.by_name.insert(name, bytes); }
+}
+""",
+    },
+    {
+        "name": "sibling_modules_in_a_cycle",
+        "fact": "cyclic_dependency",
+        "code": """
+pub mod reader {
+    pub struct Reader { pub by: Vec<super::writer::Mark> }
+}
+pub mod writer {
+    pub struct Mark(pub u64);
+    pub fn of(reader: &super::reader::Reader) -> usize { reader.by.len() }
+}
+""",
+    },
+]
+
+
+def run_fact_cases() -> int:
+    """Checks that fine code stays silent and that known faults are caught. Returns how many cases went wrong."""
+    print("==========================================================================")
+    print("PART 1b: CODE THAT MUST STAY SILENT, AND FAULTS THAT WERE MISSED")
+    print("==========================================================================")
+    wrong = 0
+    with tempfile.TemporaryDirectory(prefix="sabi-verify-facts-") as tmp:
+        for cases, must_fire in [(CLEAN_CASES, False), (CAUGHT_CASES, True)]:
+            for case in cases:
+                report = run_sabi_check(case["code"], Path(tmp), case["name"])
+                facts = [fact for f in report.get("frames", []) for fact in f.get("compiler_facts", [])]
+                fired = [fact["detail"] for fact in facts if fact.get("category") == case["fact"]]
+                is_right = bool(fired) == must_fire
+                wrong += int(not is_right)
+                expected = "caught" if must_fire else "silent"
+                print(f"  {case['name']:30s} | {expected} | {'PASS' if is_right else 'FAIL'} {'' if is_right else fired}")
+    return wrong
+
+
 def matches_detector(report: dict, spec: dict) -> list[str]:
     hits = []
     for f in report.get("frames", []):
@@ -465,7 +737,7 @@ def matches_detector(report: dict, spec: dict) -> list[str]:
     return hits
 
 
-def run_part1_mir_matrix() -> None:
+def run_part1_mir_matrix() -> int:
     print("==========================================================================")
     print("PART 1: LIVE MIR CATCH / FIX-CLOSURE / ANTI-CHEAT MATRIX (analyse.wasm)")
     print("==========================================================================")
@@ -514,6 +786,7 @@ def run_part1_mir_matrix() -> None:
         print("  HONEST GAPS EXPOSED:")
         for nm, msg in holes:
             print(f"    - {nm}: {msg}")
+    return len(holes)
 
 
 # ==========================================================================
@@ -781,8 +1054,14 @@ if __name__ == "__main__":
         default=[],
         help="Optional name=/path/to/git/repo pairs for Part 2 split-half repo taste validation",
     )
+    parser.add_argument(
+        "--native",
+        type=Path,
+        help="Path to a built sabi-attention-rustc; runs Part 1 through it and not through analyse.wasm",
+    )
     args = parser.parse_args()
-    run_part1_mir_matrix()
+    NATIVE_WRAPPER = args.native.resolve() if args.native else None
+    wrong = run_part1_mir_matrix() + run_fact_cases()
     if args.repos:
         for spec in args.repos:
             if "=" in spec:
@@ -790,3 +1069,5 @@ if __name__ == "__main__":
                 REPOS[k] = v
         if len(REPOS) >= 2:
             run_part2_taste_split_half()
+    if wrong:
+        raise SystemExit(f"{wrong} case(s) went wrong")

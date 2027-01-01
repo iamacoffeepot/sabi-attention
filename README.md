@@ -8,14 +8,16 @@ Static linters dump flat text warnings that rot behind `#[allow(...)]`; LLM code
 
 ### Key Ideas
 
-1. **Whole-Crate Interprocedural MIR Facts (`driver/analyse-attention`)**
-   - Tracks `MutexGuard` borrows across control-flow paths to detect cross-method **AB-BA lock-order inversions** (`lock_order_inversion`) and blocking/I/O calls under locks (`lock_across_blocking`, including helper callees).
+1. **Whole-Crate Interprocedural MIR Facts (`driver/sabi-attention-pass`)**
+   - Tracks `MutexGuard` borrows across control-flow paths to detect cross-method **AB-BA lock-order inversions** (`lock_order_inversion`) and blocking/I/O calls under locks (`lock_across_blocking`, including helper callees and locks taken through a helper that returns the guard).
+   - Follows blocking calls between the crates of a workspace: each crate's blocking functions are written beside its report and read when a dependent crate is analysed. A call into a crate that was not analysed is no finding.
    - Computes fixed-point transitive summaries across local helpers and combinator closures so real fixes close cleanly:
      - `unsynced_disk_mutation` follows helper calls and `.and_then(|()| sync_dir(..))` chains.
      - `async_sync_bridge` tracks `Handle::try_current()`, `runtime_flavor()`, `block_in_place` closures, and broken `core::ptr::eq` runtime checks.
-     - `quadratic_loop_op` follows helper-wrapped linear scans (`slice::contains`, `Vec::remove`) inside natural MIR loops.
+     - `quadratic_loop_op` follows helper-wrapped linear scans (`slice::contains`, `Vec::remove`) inside natural MIR loops, and counts only those on a collection that outlives the loop's turn.
+     - `unbounded_collection` looks at values that may live as long as the process, and not at maps one function fills and drops.
    - Ignores external-macro and `#[derive(...)]` generated `unsafe` (such as `pin-project-lite`) while catching user-written `unsafe` and local `macro_rules!` wrappers.
-   - Measures crate-wide Tarjan SCC cycles and cross-module coupling hubs without penalizing clean leaf sub-component decomposition.
+   - Measures crate-wide Tarjan SCC cycles between modules (a module and its own children are no cycle) and cross-module coupling hubs without penalizing clean leaf sub-component decomposition.
 
 2. **`Defect` vs. `Hotspot` Roles (`crates/sabi-attention`)**
    - **`FrameRole::Defect`**: actionable hazards expected to close to `0` when fixed; eligible to block `Stop` / `ClaudeCodeStop` agent hooks.
@@ -35,7 +37,7 @@ Static linters dump flat text warnings that rot behind `#[allow(...)]`; LLM code
 - **`crates/sabi-attention`** — Zero-dependency core library (`model`, `schema`, `dual_head`, `verdicts`, `delta`, `card`, `config`, `telemetry`, `cost_bridge`, `ledger`, `fingerprint`, `hook`).
 - **`crates/sabi-attention-cli`** — Zero-dependency CLI (`check`, `cargo`, `report`, `delta`, `gate`, `discharge`, `verdict`, `retrain`, `health`, `timeline`, `hook --mode post-invocation|stop|claude-stop`).
 - **`crates/sabi-scorer`** — Zero-dependency MIR salience scorer and profile comparator.
-- **`driver/`** — Excluded standalone workspace building both the WASI Sabi driver (`analyse.wasm`) and native `RUSTC_WRAPPER` (`sabi-attention-rustc`) against a local [Sabi](https://github.com/iamacoffeepot/sabi) checkout.
+- **`driver/`** — Excluded standalone workspace, built on Sabi's own analyse driver through its `after_analysis` hook, building both the WASI Sabi driver (`analyse.wasm`) and native `RUSTC_WRAPPER` (`sabi-attention-rustc`) against a local [Sabi](https://github.com/iamacoffeepot/sabi) checkout.
 - **`corpus/extremes/`** — Self-contained Rust MIR hazard & false-positive torture fixtures.
 - **`tools/verify_model.py`** — Live 9-detector MIR Catch / Fix-Closure / Anti-Cheat verification gate (plus optional split-half repo taste stability benchmark).
 
@@ -65,7 +67,9 @@ This builds:
 # 1. Dual-head invariance, calibration honesty, objective immunity & Goodhart battery
 cargo test --test model_verification -- --nocapture
 
-# 2. Live 9-detector MIR Catch / Fix-Closure / Anti-Cheat matrix (27 analyse.wasm compiles)
+# 2. Live 9-detector MIR Catch / Fix-Closure / Anti-Cheat matrix, and code that must stay silent or be caught.
+#    Through the native wrapper in about a second, or through analyse.wasm without `--native`.
+python3 tools/verify_model.py --native driver/target/<host-triple>/release/sabi-attention-rustc
 SABI_ROOT=/path/to/sabi python3 tools/verify_model.py
 ```
 
@@ -75,7 +79,8 @@ SABI_ROOT=/path/to/sabi python3 tools/verify_model.py
 # Analyze a single file via Sabi's analyse.wasm
 SABI_ROOT=/path/to/sabi sabi-attention check corpus/extremes/alpha_mir_hazards.rs --format digest
 
-# Analyze a Cargo workspace using sabi-attention-rustc
+# Analyze a Cargo workspace using sabi-attention-rustc. It is checked with the wrapper's Rust version, whatever the
+# workspace pins; dependencies and reports are kept in target/sabi-attention, so a later run checks only what changed.
 sabi-attention cargo --manifest-path Cargo.toml --workspace --git-diff main
 
 # Run the closed-loop checkpoint gate with optional sabi-cost proof discharge

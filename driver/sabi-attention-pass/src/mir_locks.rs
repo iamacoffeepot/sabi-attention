@@ -15,8 +15,9 @@ use rustc_middle::ty::{self, Ty, TyCtxt, TypingEnv};
 use rustc_span::def_id::{DefId, LocalDefId};
 use sabi_attention::model::SourceSpan;
 
+use super::blocking::Blocking;
 use super::classify::{
-    AdtInventory, CalleeClass, canonical_def_path, classify_callee, is_alloc_callee, is_iterator_loop_callee,
+    AdtInventory, CalleeClass, call_receiver, canonical_def_path, classify_callee, is_alloc_callee, is_iterator_loop_callee,
     is_non_trivial_drop, is_owned_guard_wrapper_ty, is_owned_lock_guard_ty, span_to_source_span,
 };
 
@@ -100,7 +101,10 @@ pub(crate) struct MirSummary {
 }
 
 /// Runs interprocedural call-graph + guard-liveness analysis across all local MIR bodies.
-pub(crate) fn analyze_crate_mir(tcx: TyCtxt<'_>, adts: &AdtInventory) -> MirSummary {
+///
+/// `blocking` comes with what the crates this one depends on were found to do, and leaves with this crate's functions in
+/// it too.
+pub(crate) fn analyze_crate_mir(tcx: TyCtxt<'_>, adts: &AdtInventory, blocking: &mut Blocking) -> MirSummary {
     let body_owners: Vec<LocalDefId> = tcx
         .hir_body_owners()
         .filter(|&def_id| {
@@ -123,6 +127,7 @@ pub(crate) fn analyze_crate_mir(tcx: TyCtxt<'_>, adts: &AdtInventory) -> MirSumm
     let mut calls_block_in_place: FxHashSet<LocalDefId> = FxHashSet::default();
     let mut direct_ptr_eq_spans: FxHashMap<LocalDefId, Vec<SourceSpan>> = FxHashMap::default();
     let mut direct_has_timeout: FxHashSet<LocalDefId> = FxHashSet::default();
+    let mut makes_sockets_nonblocking = false;
 
     for &def_id in &body_owners {
         let body = tcx.optimized_mir(def_id.to_def_id());
@@ -187,6 +192,7 @@ pub(crate) fn analyze_crate_mir(tcx: TyCtxt<'_>, adts: &AdtInventory) -> MirSumm
                     .or_default()
                     .push(span_to_source_span(tcx, *fn_span));
             }
+            makes_sockets_nonblocking |= tail == "set_nonblocking";
             if is_timeout_or_deadline_callee(&canonical, &display) {
                 direct_has_timeout.insert(def_id);
             }
@@ -194,7 +200,7 @@ pub(crate) fn analyze_crate_mir(tcx: TyCtxt<'_>, adts: &AdtInventory) -> MirSumm
                 body_unbounded_waits.push((display.clone(), span_to_source_span(tcx, *fn_span)));
             }
 
-            let class = classify_callee(tcx, callee_def_id);
+            let class = classify_callee(tcx, callee_def_id, call_receiver(tcx, func.ty(body, tcx)));
             match class {
                 CalleeClass::LocalFunction => {
                     if let Some(local_callee) = callee_def_id.as_local() {
@@ -202,10 +208,13 @@ pub(crate) fn analyze_crate_mir(tcx: TyCtxt<'_>, adts: &AdtInventory) -> MirSumm
                         callees_of.entry(def_id).or_default().insert(local_callee);
                     }
                 }
-                CalleeClass::BlockingOrIo | CalleeClass::ExternalCall => {
-                    direct_blocking_local
-                        .entry(def_id)
-                        .or_insert_with(|| canonical_def_path(tcx, callee_def_id));
+                CalleeClass::BlockingOrIo => {
+                    direct_blocking_local.entry(def_id).or_insert_with(|| display.clone());
+                }
+                CalleeClass::ExternalCall => {
+                    if let Some(operation) = blocking.reached_by(tcx, callee_def_id) {
+                        direct_blocking_local.entry(def_id).or_insert_with(|| operation.to_owned());
+                    }
                 }
                 CalleeClass::ThreadOrPoolSpawn => {
                     thread_spawns.push(ThreadSpawnSite {
@@ -272,6 +281,10 @@ pub(crate) fn analyze_crate_mir(tcx: TyCtxt<'_>, adts: &AdtInventory) -> MirSumm
         }
         let caller_name = tcx.def_path_str(def_id.to_def_id());
         for (callee_name, span) in waits {
+            // A crate that makes its sockets non-blocking polls them: accepting answers at once.
+            if makes_sockets_nonblocking && callee_name.ends_with("::accept") {
+                continue;
+            }
             unbounded_waits.push(UnboundedWaitSite {
                 caller_def_id: def_id,
                 caller_name: caller_name.clone(),
@@ -309,12 +322,13 @@ pub(crate) fn analyze_crate_mir(tcx: TyCtxt<'_>, adts: &AdtInventory) -> MirSumm
         }
     }
 
-    let transitive_blocking = propagate_blocking(&callees_of, &direct_blocking_local);
+    blocking.follow_callers(&callees_of, direct_blocking_local);
 
+    let lockers = lock_helpers(tcx, &body_owners, adts);
     let mut findings = Vec::new();
     for &def_id in &body_owners {
         let body = tcx.optimized_mir(def_id.to_def_id());
-        let body_findings = analyze_body_guards(tcx, def_id, body, &transitive_blocking, adts);
+        let body_findings = analyze_body_guards(tcx, def_id, body, blocking, &lockers, adts);
         for finding in &body_findings {
             if let Some(owner) = finding.owner_adt {
                 if tcx.def_kind(def_id) == DefKind::AssocFn {
@@ -361,37 +375,71 @@ fn record_adt_membership(
     }
 }
 
-fn propagate_blocking(
-    callees_of: &FxHashMap<LocalDefId, FxHashSet<LocalDefId>>,
-    direct: &FxHashMap<LocalDefId, String>,
-) -> FxHashMap<LocalDefId, String> {
-    let mut map = direct.clone();
-    loop {
-        let mut changed = false;
-        for (&caller, callees) in callees_of {
-            if map.contains_key(&caller) {
-                continue;
-            }
-            for &callee in callees {
-                if let Some(reason) = map.get(&callee).cloned() {
-                    map.insert(caller, reason);
-                    changed = true;
-                    break;
-                }
-            }
+/// The functions that take a lock and hand its guard to their caller (`fn state(&self) -> MutexGuard<'_, State>`), each
+/// with the field whose lock it is.
+type LockHelpers = FxHashMap<LocalDefId, Option<(LocalDefId, String)>>;
+
+fn lock_helpers(tcx: TyCtxt<'_>, body_owners: &[LocalDefId], adts: &AdtInventory) -> LockHelpers {
+    let mut helpers = LockHelpers::default();
+    for &function in body_owners {
+        let body = tcx.optimized_mir(function.to_def_id());
+        if !is_thread_lock_guard(tcx, body.return_ty()) {
+            continue;
         }
-        if !changed {
-            break;
-        }
+        let sources = collect_local_sources(body);
+        let field = body.basic_blocks.iter().find_map(|data| {
+            let TerminatorKind::Call { func, args, .. } = &data.terminator.as_ref()?.kind else {
+                return None;
+            };
+            let callee = resolve_call_target(tcx, body, func)?;
+            if classify_callee(tcx, callee, None) != CalleeClass::LockAcquire {
+                return None;
+            }
+            trace_receiver_field(body, &args.first()?.node, &sources, adts)
+        });
+        helpers.insert(function, field);
     }
-    map
+    helpers
+}
+
+/// Whether `ty` is the guard of a lock other threads wait for, or a wrapper that holds one.
+fn is_thread_lock_guard<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> bool {
+    match ty.ty_adt_def() {
+        Some(adt_def) if matches!(tcx.item_name(adt_def.did()).as_str(), "Ref" | "RefMut") => false,
+        _ => is_owned_lock_guard_ty(tcx, ty) || is_owned_guard_wrapper_ty(tcx, ty),
+    }
+}
+
+/// Whether a call takes a lock: one of the standard library's, or a function of this crate that hands back the guard.
+fn takes_lock(tcx: TyCtxt<'_>, callee: DefId, lockers: &LockHelpers) -> bool {
+    classify_callee(tcx, callee, None) == CalleeClass::LockAcquire
+        || callee.as_local().is_some_and(|callee| lockers.contains_key(&callee))
+}
+
+/// How a report names a call that blocks or starts a thread, and through which operation when it is not the call itself;
+/// `None` for a call that is not known to.
+fn blocking_call<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    callee: DefId,
+    receiver: Option<Ty<'tcx>>,
+    blocking: &Blocking,
+) -> Option<String> {
+    let display = tcx.def_path_str(callee);
+    match classify_callee(tcx, callee, receiver) {
+        CalleeClass::BlockingOrIo | CalleeClass::ThreadOrPoolSpawn => Some(display),
+        CalleeClass::ExternalCall | CalleeClass::LocalFunction => {
+            blocking.reached_by(tcx, callee).map(|operation| format!("{display} (calls {operation})"))
+        }
+        CalleeClass::LockAcquire | CalleeClass::GuardInternal | CalleeClass::ShortInMemory => None,
+    }
 }
 
 fn analyze_body_guards<'tcx>(
     tcx: TyCtxt<'tcx>,
     def_id: LocalDefId,
     body: &Body<'tcx>,
-    transitive_blocking: &FxHashMap<LocalDefId, String>,
+    blocking: &Blocking,
+    lockers: &LockHelpers,
     adts: &AdtInventory,
 ) -> Vec<CriticalSectionFinding> {
     let typing_env = TypingEnv::post_analysis(tcx, def_id.to_def_id());
@@ -407,14 +455,15 @@ fn analyze_body_guards<'tcx>(
             continue;
         };
         let Some(callee_def_id) = resolve_call_target(tcx, body, func) else { continue };
-        if classify_callee(tcx, callee_def_id) != CalleeClass::LockAcquire {
+        if !takes_lock(tcx, callee_def_id, lockers) {
             continue;
         }
 
         let Some(next_bb) = *target else { continue };
-        let receiver_owner = args
-            .first()
-            .and_then(|arg| trace_receiver_field(body, &arg.node, &assignments, adts));
+        let of_helper = callee_def_id.as_local().and_then(|callee| lockers.get(&callee)).cloned().flatten();
+        let receiver_owner = of_helper.or_else(|| {
+            args.first().and_then(|arg| trace_receiver_field(body, &arg.node, &assignments, adts))
+        });
         let (owner_adt, field_name) = match receiver_owner {
             Some((adt, field)) => (Some(adt), Some(field)),
             None => (infer_single_adt_from_args(body, adts), None),
@@ -429,6 +478,7 @@ fn analyze_body_guards<'tcx>(
         let mut non_trivial_drops = Vec::new();
         let mut short_in_memory_calls = Vec::new();
         let mut seen_events: BTreeSet<String> = BTreeSet::new();
+        let mut waits_for_change = false;
 
         // Forward dataflow separating owned guard locals (`live_guards`) from un-unwrapped
         // guard wrappers (`live_wrappers`: `LockResult`, `ControlFlow`, `Option`).
@@ -593,25 +643,16 @@ fn analyze_body_guards<'tcx>(
                         if has_live_guard {
                             if let Some(inner_def_id) = resolve_call_target(tcx, body, inner_func) {
                                 let inner_display = tcx.def_path_str(inner_def_id);
-                                let inner_class = classify_callee(tcx, inner_def_id);
                                 let call_span = span_to_source_span(tcx, *inner_span);
-                                match inner_class {
-                                    CalleeClass::BlockingOrIo | CalleeClass::ExternalCall | CalleeClass::ThreadOrPoolSpawn => {
-                                        if seen_events.insert(format!("ext:{inner_display}")) {
-                                            blocking_or_external_calls.push((inner_display, call_span));
-                                        }
-                                    }
-                                    CalleeClass::LocalFunction => {
-                                        if let Some(local_callee) = inner_def_id.as_local() {
-                                            if let Some(via) = transitive_blocking.get(&local_callee) {
-                                                let desc = format!("{inner_display} (calls {via})");
-                                                if seen_events.insert(format!("local_ext:{inner_display}")) {
-                                                    blocking_or_external_calls.push((desc, call_span));
-                                                }
-                                            }
-                                        }
-                                    }
-                                    _ => {}
+                                let receiver = call_receiver(tcx, inner_func.ty(body, tcx));
+                                // A condition variable lets go of the lock whose guard it is given.
+                                let lets_go = is_condvar_wait(tcx, inner_def_id);
+                                waits_for_change |= lets_go;
+                                if !lets_go
+                                    && let Some(called) = blocking_call(tcx, inner_def_id, receiver, blocking)
+                                    && seen_events.insert(format!("ext:{inner_display}"))
+                                {
+                                    blocking_or_external_calls.push((called, call_span));
                                 }
                             }
                         }
@@ -649,7 +690,8 @@ fn analyze_body_guards<'tcx>(
                             let canonical = canonical_def_path(tcx, inner_def_id);
                             let inner_display = tcx.def_path_str(inner_def_id);
                             let tail = canonical.rsplit("::").next().unwrap_or(canonical.as_str());
-                            let inner_class = classify_callee(tcx, inner_def_id);
+                            let receiver = call_receiver(tcx, inner_func.ty(body, tcx));
+                            let inner_class = classify_callee(tcx, inner_def_id, receiver);
                             let call_span = span_to_source_span(tcx, *inner_span);
 
                             if is_explicit_panic_callee(&canonical, &inner_display) {
@@ -659,12 +701,18 @@ fn analyze_body_guards<'tcx>(
                             }
 
                             match inner_class {
-                                CalleeClass::LockAcquire => {
+                                _ if takes_lock(tcx, inner_def_id, lockers) => {
                                     if seen_events.insert(format!("nested:{inner_display}:{}", call_span.start_line)) {
                                         if let (Some(o_adt), Some(o_field)) = (owner_adt, field_name.as_deref())
-                                            && let Some((i_adt, i_field)) = inner_args
-                                                .first()
-                                                .and_then(|arg| trace_receiver_field(body, &arg.node, &assignments, adts))
+                                            && let Some((i_adt, i_field)) = inner_def_id
+                                                .as_local()
+                                                .and_then(|callee| lockers.get(&callee))
+                                                .cloned()
+                                                .flatten()
+                                                .or_else(|| {
+                                                    let receiver = inner_args.first()?;
+                                                    trace_receiver_field(body, &receiver.node, &assignments, adts)
+                                                })
                                         {
                                             let outer_key = format!("{}::{o_field}", tcx.def_path_str(o_adt.to_def_id()));
                                             let inner_key = format!("{}::{i_field}", tcx.def_path_str(i_adt.to_def_id()));
@@ -681,21 +729,16 @@ fn analyze_body_guards<'tcx>(
                                         nested_locks.push((inner_display, call_span));
                                     }
                                 }
-                                CalleeClass::BlockingOrIo | CalleeClass::ExternalCall | CalleeClass::ThreadOrPoolSpawn => {
-                                    if seen_events.insert(format!("ext:{inner_display}")) {
-                                        blocking_or_external_calls.push((inner_display, call_span));
-                                    }
-                                }
-                                CalleeClass::LocalFunction => {
-                                    if let Some(local_callee) = inner_def_id.as_local() {
-                                        if let Some(via) = transitive_blocking.get(&local_callee) {
-                                            let desc = format!("{inner_display} (calls {via})");
-                                            if seen_events.insert(format!("local_ext:{inner_display}")) {
-                                                blocking_or_external_calls.push((desc, call_span));
-                                            }
-                                        } else if seen_events.insert(format!("short:{inner_display}")) {
-                                            short_in_memory_calls.push(inner_display);
+                                CalleeClass::BlockingOrIo
+                                | CalleeClass::ThreadOrPoolSpawn
+                                | CalleeClass::ExternalCall
+                                | CalleeClass::LocalFunction => {
+                                    if let Some(called) = blocking_call(tcx, inner_def_id, receiver, blocking) {
+                                        if seen_events.insert(format!("ext:{inner_display}")) {
+                                            blocking_or_external_calls.push((called, call_span));
                                         }
+                                    } else if seen_events.insert(format!("short:{inner_display}")) {
+                                        short_in_memory_calls.push(inner_display);
                                     }
                                 }
                                 CalleeClass::ShortInMemory => {
@@ -711,7 +754,7 @@ fn analyze_body_guards<'tcx>(
                                         short_in_memory_calls.push(inner_display);
                                     }
                                 }
-                                CalleeClass::GuardInternal => {}
+                                CalleeClass::GuardInternal | CalleeClass::LockAcquire => {}
                             }
                         }
                     }
@@ -788,6 +831,11 @@ fn analyze_body_guards<'tcx>(
             }
         }
 
+        // A loop around a wait turns once for each time it is woken, and holds the lock for none of the waiting.
+        if waits_for_change {
+            loops_under_lock.retain(|(what, _)| what != CFG_LOOP);
+        }
+
         findings.push(CriticalSectionFinding {
             owner_adt,
             field_name,
@@ -810,7 +858,7 @@ fn analyze_body_guards<'tcx>(
             def_id,
             body,
             layout,
-            transitive_blocking,
+            blocking,
             adts,
             &mut findings,
         );
@@ -827,7 +875,7 @@ fn detect_coroutine_guards_across_await<'tcx>(
     _def_id: LocalDefId,
     body: &Body<'tcx>,
     layout: &rustc_middle::mir::CoroutineLayout<'tcx>,
-    transitive_blocking: &FxHashMap<LocalDefId, String>,
+    blocking: &Blocking,
     adts: &AdtInventory,
     findings: &mut Vec<CriticalSectionFinding>,
 ) {
@@ -896,25 +944,12 @@ fn detect_coroutine_guards_across_await<'tcx>(
             }
             TerminatorKind::Call { func, target, fn_span, .. } => {
                 if let Some(callee_def_id) = resolve_call_target(tcx, body, func) {
-                    let display = tcx.def_path_str(callee_def_id);
-                    let class = classify_callee(tcx, callee_def_id);
                     let call_span = span_to_source_span(tcx, *fn_span);
-                    match class {
-                        CalleeClass::BlockingOrIo | CalleeClass::ExternalCall | CalleeClass::ThreadOrPoolSpawn => {
-                            if seen_post.insert(format!("ext:{display}")) {
-                                post_await_blocking.push((display, call_span));
-                            }
-                        }
-                        CalleeClass::LocalFunction => {
-                            if let Some(local_callee) = callee_def_id.as_local() {
-                                if let Some(via) = transitive_blocking.get(&local_callee) {
-                                    if seen_post.insert(format!("local:{display}")) {
-                                        post_await_blocking.push((format!("{display} (calls {via})"), call_span));
-                                    }
-                                }
-                            }
-                        }
-                        _ => {}
+                    let receiver = call_receiver(tcx, func.ty(body, tcx));
+                    if let Some(called) = blocking_call(tcx, callee_def_id, receiver, blocking)
+                        && seen_post.insert(called.clone())
+                    {
+                        post_await_blocking.push((called, call_span));
                     }
                 }
                 if let Some(next) = *target {
@@ -979,6 +1014,14 @@ fn rvalue_refs_saved_guard<'tcx>(
     })
 }
 
+/// How a report names a loop that is written out, and is no iterator's.
+const CFG_LOOP: &str = "MIR CFG loop";
+
+fn is_condvar_wait(tcx: TyCtxt<'_>, callee: DefId) -> bool {
+    let display = tcx.def_path_str(callee);
+    display.contains("Condvar::wait")
+}
+
 fn record_cfg_loop(
     tcx: TyCtxt<'_>,
     span: rustc_span::Span,
@@ -987,7 +1030,7 @@ fn record_cfg_loop(
 ) {
     let loop_span = span_to_source_span(tcx, span);
     if seen_events.insert(format!("cfg_loop:{}", loop_span.start_line)) {
-        loops_under_lock.push(("MIR CFG loop".to_owned(), loop_span));
+        loops_under_lock.push((CFG_LOOP.to_owned(), loop_span));
     }
 }
 
