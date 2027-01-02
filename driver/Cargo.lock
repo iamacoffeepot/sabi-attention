@@ -2861,8 +2861,6 @@ dependencies = [
  "rustc_target",
  "rustc_type_ir",
  "sabi-analyse-lower",
- "sabi-attention",
- "sabi-attention-pass",
  "sabi-contracts",
  "sabi-macro-bridge",
  "sabi-program",
@@ -2884,12 +2882,29 @@ dependencies = [
  "rustc_middle",
  "rustc_session",
  "rustc_span",
+ "rustc_structures",
  "sabi-contracts",
 ]
 
 [[package]]
 name = "sabi-attention"
 version = "0.1.0"
+
+[[package]]
+name = "sabi-attention-driver"
+version = "0.0.0"
+dependencies = [
+ "rustc_codegen_ssa",
+ "rustc_driver_impl",
+ "rustc_interface",
+ "rustc_metadata",
+ "rustc_middle",
+ "rustc_session",
+ "sabi-analyse-driver",
+ "sabi-attention-pass",
+ "sabi-contracts",
+ "sabi-program",
+]
 
 [[package]]
 name = "sabi-attention-pass"

@@ -11,12 +11,14 @@ extern crate rustc_hir;
 extern crate rustc_middle;
 extern crate rustc_span;
 
+mod blocking;
 mod bounds;
 mod classify;
 mod cohesion;
 mod hazards;
 mod macro_graph;
 mod mir_locks;
+mod scans;
 mod synthesize;
 
 use std::fs;
@@ -39,9 +41,17 @@ pub fn emit_to_path(tcx: TyCtxt<'_>, path: &Path) {
         return;
     }
 
+    // Only a run over a workspace has a directory of its own, where the reports of the crates this one depends on are.
+    let reports = path.parent().filter(|directory| !directory.as_os_str().is_empty());
+
     let report = with_no_trimmed_paths!({
         let adts = classify::scan_local_adts(tcx);
-        let mir_summary = mir_locks::analyze_crate_mir(tcx, &adts);
+        let mut blocking = blocking::Blocking::of_dependencies(tcx, reports);
+        let mir_summary = mir_locks::analyze_crate_mir(tcx, &adts, &mut blocking);
+        if let Some(reports) = reports {
+            blocking.write(tcx, reports);
+        }
+
         let cohesion_summary = cohesion::analyze_cohesion(tcx);
         let macro_summary = macro_graph::analyze_macro_graph(tcx);
         let bounds_summary = bounds::analyze_unbounded_collections(tcx);

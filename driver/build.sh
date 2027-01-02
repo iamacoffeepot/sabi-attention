@@ -72,12 +72,12 @@ if [[ "$MODE" == "wasm" || "$MODE" == "all" ]]; then
         exit 1
     fi
     echo "==> building analyse.wasm (rustc $RELEASE, wasm32-wasip1)"
-    CFG_COMPILER_HOST_TRIPLE="wasm32-wasip1"     RUSTC_WRAPPER="$DRIVER/rustc-any-directory"     RP_FACTORY_REPOSITORY="$SABI"     CARGO_TARGET_WASM32_WASIP1_RUSTFLAGS="--sysroot=$UNWIND_SYSROOT -Cpanic=unwind -Clink-arg=-zstack-size=67108864 -Clink-arg=--export=__stack_pointer -Cllvm-args=-phi-elim-split-all-critical-edges -Ctarget-feature=+simd128,+relaxed-simd,+nontrapping-fptoint,+sign-ext,+bulk-memory,+mutable-globals,+exception-handling -Ccodegen-units=16 -Cmetadata=sabi-attention-1"     cargo "+$TOOLCHAIN" build --release --target wasm32-wasip1 -p sabi-analyse-driver --bin analyse
+    CFG_COMPILER_HOST_TRIPLE="wasm32-wasip1"     RUSTC_WRAPPER="$DRIVER/rustc-any-directory"     RP_FACTORY_REPOSITORY="$SABI"     CARGO_TARGET_WASM32_WASIP1_RUSTFLAGS="--sysroot=$UNWIND_SYSROOT -Cpanic=unwind -Clink-arg=-zstack-size=67108864 -Clink-arg=--export=__stack_pointer -Cllvm-args=-phi-elim-split-all-critical-edges -Ctarget-feature=+simd128,+relaxed-simd,+nontrapping-fptoint,+sign-ext,+bulk-memory,+mutable-globals,+exception-handling -Ccodegen-units=16 -Cmetadata=sabi-attention-1"     cargo "+$TOOLCHAIN" build --release --target wasm32-wasip1 -p sabi-attention-driver --bin analyse
     echo "built: $TARGET_DIR/wasm32-wasip1/release/analyse.wasm"
 fi
 
 if [[ "$MODE" == "native" || "$MODE" == "all" ]]; then
     echo "==> building sabi-attention-rustc (rustc $RELEASE, $HOST_TRIPLE)"
-    CFG_COMPILER_HOST_TRIPLE="$HOST_TRIPLE"     cargo "+$TOOLCHAIN" build --release --target "$HOST_TRIPLE" -p sabi-analyse-driver --bin sabi-attention-rustc
+    CFG_COMPILER_HOST_TRIPLE="$HOST_TRIPLE"     cargo "+$TOOLCHAIN" build --release --target "$HOST_TRIPLE" -p sabi-attention-driver --bin sabi-attention-rustc
     echo "built: $TARGET_DIR/$HOST_TRIPLE/release/sabi-attention-rustc"
 fi

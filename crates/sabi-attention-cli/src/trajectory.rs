@@ -1057,7 +1057,7 @@ mod tests {
     use sabi_attention::model::{AttentionFrame, AttentionReport, ImpactCone, Obligation, ObligationKind, ObligationMode};
     use sabi_scorer::{default_objective, default_taste_strict_actor};
 
-    use crate::scoring::{DualHeadConfig, ProfileSource, ResolvedProfile};
+    use crate::scoring::{DualHeadConfig, ProfileSource, ResolvedProfile, ReviewScope};
 
     use super::{LoopPhase, RecommendedAction, TrajectoryLog, compute_delta, evaluate_snapshot};
 
@@ -1091,7 +1091,7 @@ mod tests {
         (
             ResolvedProfile { profile: default_objective(), source: ProfileSource::BuiltInDefault },
             ResolvedProfile { profile: default_taste_strict_actor(), source: ProfileSource::BuiltInDefault },
-            DualHeadConfig { min_objective: 50, min_taste: 70, top: 3, changed_files: Vec::new() },
+            DualHeadConfig { min_objective: 50, min_taste: 70, top: 3, scope: ReviewScope::Everything },
         )
     }
 
@@ -1193,7 +1193,7 @@ mod tests {
         let objective = ResolvedProfile { profile: default_objective(), source: ProfileSource::BuiltInDefault };
         let taste = ResolvedProfile { profile: default_taste_strict_actor(), source: ProfileSource::BuiltInDefault };
         let ledger = Ledger::default();
-        let config = DualHeadConfig { min_objective: 50, min_taste: 70, top: 10, changed_files: Vec::new() };
+        let config = DualHeadConfig { min_objective: 50, min_taste: 70, top: 10, scope: ReviewScope::Everything };
 
         // Before: 4 async_sync_bridge + 1 ptr_identity_comparison in a single function.
         let rep_before = AttentionReport {
@@ -1260,7 +1260,7 @@ mod tests {
         let objective = ResolvedProfile { profile: default_objective(), source: ProfileSource::BuiltInDefault };
         let taste = ResolvedProfile { profile: default_taste_strict_actor(), source: ProfileSource::BuiltInDefault };
         let ledger = Ledger::default();
-        let config = DualHeadConfig { min_objective: 50, min_taste: 70, top: 10, changed_files: Vec::new() };
+        let config = DualHeadConfig { min_objective: 50, min_taste: 70, top: 10, scope: ReviewScope::Everything };
 
         let before = AttentionReport {
             crate_name: "demo".to_owned(),

@@ -9,7 +9,7 @@ use rustc_span::def_id::LocalDefId;
 use sabi_attention::fingerprint::compute_frame_fingerprint;
 use sabi_attention::model::{
     AttentionFrame, AttentionReport, CompilerFact, ConeSymbol, FactCategory, ImpactCone, Obligation, ObligationKind,
-    ObligationMode, Region, SourceSpan,
+    ObligationMode, Region,
 };
 
 use super::bounds::{BoundsSummary, UnboundedFieldFinding};
@@ -43,7 +43,7 @@ pub(crate) fn build_report(
     candidate_adts.extend(cohesion.by_adt.keys().copied());
     candidate_adts.extend(bounds.by_adt.keys().copied());
     for (&adt_id, metrics) in &macro_graph.by_adt {
-        if metrics.in_cycle || metrics.is_high_fan_coupling() {
+        if metrics.is_high_fan_coupling() {
             candidate_adts.insert(adt_id);
         }
     }
@@ -106,7 +106,6 @@ struct FrameSignals {
     is_bespoke_scheduler: bool,
     fan_in: u32,
     fan_out: u32,
-    in_cycle: bool,
     is_high_fan_coupling: bool,
 }
 
@@ -125,7 +124,6 @@ fn build_adt_frame(
         sync_summary.is_some_and(|s| s.has_queue_field && (s.has_map_field || s.has_state_field));
     let has_disjoint_clusters = cohesion.is_some_and(|c| c.disjoint_clusters.len() >= 2);
     let has_leaky_pub_sync = cohesion.is_some_and(|c| !c.leaky_pub_sync_fields.is_empty());
-    let in_cycle = graph.is_some_and(|g| g.in_cycle);
     let is_high_fan_coupling = graph.is_some_and(AdtGraphMetrics::is_high_fan_coupling);
     let has_unbounded_collection = !unbounded_fields.is_empty();
 
@@ -133,7 +131,6 @@ fn build_adt_frame(
         && !is_bespoke_scheduler
         && !has_disjoint_clusters
         && !has_leaky_pub_sync
-        && !in_cycle
         && !is_high_fan_coupling
         && !has_unbounded_collection
     {
@@ -173,7 +170,6 @@ fn build_adt_frame(
         is_bespoke_scheduler,
         fan_in: graph.map_or(0, |g| g.fan_in),
         fan_out: graph.map_or(0, |g| g.fan_out),
-        in_cycle,
         is_high_fan_coupling,
     };
 
@@ -275,8 +271,9 @@ fn build_adt_frame(
                 span: Some(span.clone()),
             });
         }
+        // One critical section is one finding, however many passes over the data it makes.
+        signals.loop_under_lock_count += usize::from(!finding.loops_under_lock.is_empty());
         for (loop_desc, span) in &finding.loops_under_lock {
-            signals.loop_under_lock_count += 1;
             facts.push(CompilerFact {
                 category: FactCategory::LoopUnderLock,
                 detail: format!(
@@ -334,7 +331,7 @@ fn build_adt_frame(
             facts.push(CompilerFact {
                 category: FactCategory::ShortInMemoryUnderLock,
                 detail: format!(
-                    "`{}` drops guard on `self.{field_label}` after short in-memory ops ({ops}); no blocking/external calls under lock.",
+                    "`{}` drops guard on `self.{field_label}` after short in-memory ops ({ops}); no call under the lock is known to block.",
                     finding.method_name
                 ),
                 span: Some(finding.acquire_span.clone()),
@@ -378,18 +375,8 @@ fn build_adt_frame(
         }
     }
 
-    // Scale 2 (Macro): Tarjan SCC cycles and high fan-in/fan-out coupling.
+    // Scale 2 (Macro): high fan-in/fan-out coupling.
     if let Some(metrics) = graph {
-        if metrics.in_cycle {
-            facts.push(CompilerFact {
-                category: FactCategory::CyclicDependency,
-                detail: format!(
-                    "`{adt_name}` participates in a cyclic dependency SCC with [{}].",
-                    metrics.cycle_peers.join(", ")
-                ),
-                span: Some(adt_span.clone()),
-            });
-        }
         if metrics.is_high_fan_coupling() {
             facts.push(CompilerFact {
                 category: FactCategory::HighFanCoupling,
@@ -417,7 +404,7 @@ fn build_adt_frame(
                 span: uf.field_span.clone(),
             });
         }
-        let sample_site = uf.growth_sites.first().map(|(c, s)| format!(" (e.g. `{c}` at {})", s.display_short())).unwrap_or_default();
+        let sample_site = uf.growth_sites.first().map(|(c, _)| format!(" (e.g. `{c}`)")).unwrap_or_default();
         facts.push(CompilerFact {
             category: FactCategory::UnboundedCollection,
             detail: format!(
@@ -434,6 +421,8 @@ fn build_adt_frame(
         (format!("sync:{adt_name}"), "concurrency.shared_mutability".to_owned())
     } else if has_disjoint_clusters || has_leaky_pub_sync {
         (format!("arch:{adt_name}"), "architecture.cohesion".to_owned())
+    } else if has_unbounded_collection {
+        (format!("growth:{adt_name}"), "bounds.unbounded_collection".to_owned())
     } else {
         (format!("macro:{adt_name}"), "architecture.coupling".to_owned())
     };
@@ -483,7 +472,7 @@ fn build_adt_features(signals: &FrameSignals) -> BTreeMap<String, u32> {
     features.insert("bespoke_scheduler".to_owned(), u32::from(signals.is_bespoke_scheduler));
     features.insert("fan_in".to_owned(), signals.fan_in);
     features.insert("fan_out".to_owned(), signals.fan_out);
-    features.insert("in_cycle".to_owned(), u32::from(signals.in_cycle));
+    features.insert("in_cycle".to_owned(), 0);
     features
 }
 
@@ -538,9 +527,6 @@ fn score_adt_frame(signals: &FrameSignals) -> (u8, ObligationKind, ObligationMod
             84
         };
         return (base, ObligationKind::Concern, ObligationMode::JustifyOrRedesign);
-    }
-    if signals.in_cycle {
-        return (82, ObligationKind::Concern, ObligationMode::JustifyOrRedesign);
     }
     if signals.non_trivial_drop_count > 0 {
         let base = if signals.sync_field_count > 1 || signals.disjoint_cluster_count >= 2 {
@@ -598,8 +584,6 @@ fn build_summary_text(adt_name: &str, signals: &FrameSignals) -> String {
         format!(
             "`{adt_name}` executes an O(N) loop/scan while holding a lock guard{cluster_note}."
         )
-    } else if signals.in_cycle {
-        format!("`{adt_name}` participates in a cyclic dependency SCC across crate types.")
     } else if signals.non_trivial_drop_count > 0 {
         format!(
             "`{adt_name}` has {} sync field(s) and runs a non-trivial `Drop` while holding a lock guard.",
@@ -614,6 +598,11 @@ fn build_summary_text(adt_name: &str, signals: &FrameSignals) -> String {
         format!(
             "`{adt_name}` exposes {} synchronization/interior-mutability field(s) as `pub`.",
             signals.leaky_pub_sync_count
+        )
+    } else if signals.unbounded_collection_count > 0 {
+        format!(
+            "`{adt_name}` has {} collection field(s) that only ever grow.",
+            signals.unbounded_collection_count
         )
     } else if signals.is_high_fan_coupling {
         format!(
@@ -670,11 +659,6 @@ fn build_questions(adt_name: &str, signals: &FrameSignals) -> Vec<String> {
     if signals.leaky_pub_sync_count > 0 {
         questions.push(format!(
             "Should the `pub` synchronization/interior-mutability field(s) on `{adt_name}` be encapsulated behind methods so callers cannot bypass invariants or memory orderings?"
-        ));
-    }
-    if signals.in_cycle {
-        questions.push(format!(
-            "Can the cyclic dependency involving `{adt_name}` be broken by extracting a shared interface/event type or inverting ownership?"
         ));
     }
     if signals.is_high_fan_coupling {
@@ -804,25 +788,19 @@ fn build_module_cycle_frame(cycle: &ModuleCycle) -> AttentionFrame {
     let label = cycle.modules.join(" <-> ");
     let first = cycle.modules.first().map(String::as_str).unwrap_or("root");
     let regions = cycle
-        .modules
+        .uses
         .iter()
-        .map(|module| Region {
-            symbol: module.clone(),
-            ty: "module".to_owned(),
-            span: SourceSpan {
-                file: String::new(),
-                start_line: 1,
-                start_column: 1,
-                end_line: 1,
-                end_column: 1,
-            },
+        .map(|found| Region { symbol: found.user.clone(), ty: format!("uses `{}`", found.used), span: found.span.clone() })
+        .collect();
+    let facts = cycle
+        .uses
+        .iter()
+        .map(|found| CompilerFact {
+            category: FactCategory::CyclicDependency,
+            detail: format!("`{}` uses `{}`: `{}` names `{}`.", found.from, found.to, found.user, found.used),
+            span: Some(found.span.clone()),
         })
         .collect();
-    let facts = vec![CompilerFact {
-        category: FactCategory::CyclicDependency,
-        detail: format!("Modules form a strongly connected dependency cycle: {label}."),
-        span: None,
-    }];
     let mut features = empty_feature_vector();
     features.insert("in_cycle".to_owned(), 1);
 
@@ -1241,17 +1219,16 @@ fn build_deep_hazard_frames(tcx: TyCtxt<'_>, mir: &MirSummary, hazards: &Hazards
             salience: 88,
             summary: format!("`{}` mutates `&mut` state both before and after a `.await` suspension point (cancellation-safety hazard).", site.caller_name),
             regions: vec![
+                Region { symbol: site.caller_name.clone(), ty: "write_before".to_owned(), span: site.before_span.clone() },
                 Region { symbol: site.caller_name.clone(), ty: "await_yield".to_owned(), span: site.yield_span.clone() },
+                Region { symbol: site.caller_name.clone(), ty: "write_after".to_owned(), span: site.after_span.clone() },
             ],
             compiler_facts: vec![
                 CompilerFact {
                     category: FactCategory::MutationAcrossAwait,
                     detail: format!(
-                        "`{}` writes `&mut` state at {}, suspends at `.await` ({}), and mutates again after resume ({}). Dropping the future at `.await` leaves half-mutated state.",
+                        "`{}` writes `&mut` state, suspends at this `.await`, and writes it again after resuming. Dropping the future at the `.await` leaves half-mutated state.",
                         site.caller_name,
-                        site.before_span.display_short(),
-                        site.yield_span.display_short(),
-                        site.after_span.display_short(),
                     ),
                     span: Some(site.yield_span.clone()),
                 },
@@ -1294,9 +1271,8 @@ fn build_deep_hazard_frames(tcx: TyCtxt<'_>, mir: &MirSummary, hazards: &Hazards
             compiler_facts: vec![CompilerFact {
                 category: FactCategory::LockOrderInversion,
                 detail: format!(
-                    "`{}` acquires `{}` while holding `{}` ({}), while `{}` acquires `{}` while holding `{}` ({}) — static AB-BA deadlock cycle.",
-                    inv.ab_method, inv.lock_b, inv.lock_a, inv.ab_span.display_short(),
-                    inv.ba_method, inv.lock_a, inv.lock_b, inv.ba_span.display_short(),
+                    "`{}` acquires `{}` while holding `{}`, while `{}` acquires `{}` while holding `{}` — static AB-BA deadlock cycle.",
+                    inv.ab_method, inv.lock_b, inv.lock_a, inv.ba_method, inv.lock_a, inv.lock_b,
                 ),
                 span: Some(inv.ab_span.clone()),
             }],

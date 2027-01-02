@@ -329,25 +329,60 @@ fn cargo_subcommand_runs_isolated_and_collects_wrapper_reports() {
 
     let manifest_path = crate_dir.join("Cargo.toml");
     let ledger_path = dir.join("ledger.json");
-    let output = Command::new(bin_path())
-        .args([
-            "cargo",
-            "--manifest-path",
-            &manifest_path.to_string_lossy(),
-            "--wrapper",
-            &wrapper_path.to_string_lossy(),
-            "--format",
-            "digest",
-            "--ledger",
-            &ledger_path.to_string_lossy(),
-        ])
-        .output()
-        .expect("run sabi-attention cargo");
-    assert!(output.status.success(), "stderr: {}", String::from_utf8_lossy(&output.stderr));
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    let check = || {
+        let output = Command::new(bin_path())
+            .args([
+                "cargo",
+                "--manifest-path",
+                &manifest_path.to_string_lossy(),
+                "--wrapper",
+                &wrapper_path.to_string_lossy(),
+                "--format",
+                "digest",
+                "--ledger",
+                &ledger_path.to_string_lossy(),
+            ])
+            .output()
+            .expect("run sabi-attention cargo");
+        assert!(output.status.success(), "stderr: {}", String::from_utf8_lossy(&output.stderr));
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    };
+    let stdout = check();
     assert!(stdout.contains("mini_crate"));
     assert!(stdout.contains("[#1] sync:MiniWorker"));
-    assert!(!crate_dir.join("target").exists(), "cargo check must use an isolated CARGO_TARGET_DIR");
+
+    // What the repository builds for itself is left alone.
+    let built: Vec<_> = fs::read_dir(crate_dir.join("target"))
+        .expect("a target directory")
+        .map(|entry| entry.expect("an entry").file_name())
+        .collect();
+    assert_eq!(built, ["sabi-attention"]);
+
+    // Cargo checks nothing the second time, and what it found before still stands.
+    assert!(check().contains("[#1] sync:MiniWorker"));
+
+    // The documented way to review a change: in the repository, its manifest named alone, against a commit.
+    let git = |args: &[&str]| {
+        let identity = ["-c", "user.name=test", "-c", "user.email=test@example.invalid"];
+        let status = Command::new("git").current_dir(&crate_dir).args(identity).args(args).status().expect("run git");
+        assert!(status.success(), "git {args:?}");
+    };
+    git(&["init", "-q"]);
+    git(&["add", "src", "Cargo.toml"]);
+    git(&["commit", "-q", "-m", "first"]);
+    let review = || {
+        let output = Command::new(bin_path())
+            .current_dir(&crate_dir)
+            .args(["cargo", "--manifest-path", "Cargo.toml", "--git-diff", "HEAD", "--format", "digest"])
+            .args(["--wrapper", &wrapper_path.to_string_lossy(), "--ledger", &ledger_path.to_string_lossy()])
+            .output()
+            .expect("run sabi-attention cargo --git-diff");
+        assert!(output.status.success(), "stderr: {}", String::from_utf8_lossy(&output.stderr));
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    };
+    assert!(!review().contains("sync:MiniWorker"), "an unchanged file is no part of the review");
+    fs::write(crate_dir.join("src/lib.rs"), "pub fn ping() -> u32 { 43 }\n").expect("change lib.rs");
+    assert!(review().contains("[#1] sync:MiniWorker"));
 
     let _ = fs::remove_dir_all(&dir);
 }

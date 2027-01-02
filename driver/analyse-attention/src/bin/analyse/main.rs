@@ -1,4 +1,8 @@
-//! The analyse program: one compilation under the run contract.
+//! The analyse program with the attention pass in it: one compilation under the run contract.
+//!
+//! This is the entry point of Sabi's own `analyse` program (`programs/analyse/driver/src/bin/analyse/main.rs`), which
+//! has to be a file here because its exports are the program's and not the driver library's. The only change is that
+//! `main` registers the attention pass with the driver first.
 //!
 //! It takes no arguments and reads no environment. The input is `/in/input` and the artifacts it reaches under
 //! `/store`; the result is `/out/result` and `/out/staged`. A compile error is a result. Anything this returns
@@ -23,7 +27,7 @@ use std::process::ExitCode;
 #[cfg(rp_fills)]
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use sabi_analyse_driver::program;
+use sabi_analyse_driver::{Compilation, program, register_after_analysis_hook};
 #[cfg(rp_fills)]
 use sabi_contracts::Blob;
 use sabi_program::Run;
@@ -33,6 +37,11 @@ use sabi_program::Run;
 const SCRATCH: &str = "/out/scratch";
 
 fn main() -> ExitCode {
+    register_after_analysis_hook(|tcx| {
+        sabi_attention_pass::emit(tcx);
+        Compilation::Continue
+    });
+
     #[cfg(rp_fills)]
     if let Some(pause) = pause_named(UNTIL.load(Ordering::Relaxed)) {
         return ExitCode::from(status(program::run_until(&Run::contract(), Path::new(SCRATCH), pause)));

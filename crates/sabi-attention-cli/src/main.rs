@@ -32,7 +32,7 @@ use crate::trajectory::{
     TrajectoryLog, compute_delta, evaluate_snapshot, render_delta_digest, render_delta_json, render_delta_prompt,
 };
 use crate::scoring::{
-    DualHeadConfig, apply_feedback, load_baseline_profile, load_objective_profile, load_status_taste_profile,
+    DualHeadConfig, ReviewScope, apply_feedback, load_baseline_profile, load_objective_profile, load_status_taste_profile,
     load_taste_profile, score_reports,
 };
 
@@ -122,7 +122,7 @@ fn cmd_delta(args: &DeltaArgs) -> Result<ExitCode, String> {
         min_objective: args.scoring.min_objective,
         min_taste: args.scoring.min_taste,
         top: args.scoring.top,
-        changed_files: Vec::new(),
+        scope: ReviewScope::Everything,
     };
 
     let before = evaluate_snapshot(&before_reports, &objective, &taste, &before_ledger, &config);
@@ -227,12 +227,12 @@ fn cmd_hook(args: &HookArgs) -> Result<ExitCode, String> {
 
     let objective = load_objective_profile(args.scoring.objective_profile.as_deref(), &repo_root)?;
     let taste = load_taste_profile(args.scoring.taste_profile.as_deref(), &repo_root)?;
-    let changed_files = resolve_changed_files(&args.scoring, Some(&source_root))?;
+    let scope = resolve_scope(&args.scoring, Some(&source_root))?;
     let config = DualHeadConfig {
         min_objective: args.scoring.min_objective,
         min_taste: args.scoring.min_taste,
         top: args.scoring.top,
-        changed_files,
+        scope,
     };
     let scored = score_reports(&[report], &objective, &taste, &ledger, config);
     let outcome = scored.to_filter_outcome();
@@ -259,12 +259,12 @@ fn score_and_render(
         CostBridgeSummary::default()
     };
 
-    let changed_files = resolve_changed_files(scoring, source_root.as_deref())?;
+    let scope = resolve_scope(scoring, source_root.as_deref())?;
     let config = DualHeadConfig {
         min_objective: scoring.min_objective,
         min_taste: scoring.min_taste,
         top: scoring.top,
-        changed_files,
+        scope,
     };
     let outcome = score_reports(&owned_reports, &objective, &taste, &ledger, config);
 
@@ -286,7 +286,10 @@ fn score_and_render(
 }
 
 
-fn resolve_changed_files(scoring: &ScoringOptions, source_root: Option<&Path>) -> Result<Vec<String>, String> {
+fn resolve_scope(scoring: &ScoringOptions, source_root: Option<&Path>) -> Result<ReviewScope, String> {
+    if scoring.git_diff.is_none() && scoring.changed_files.is_empty() {
+        return Ok(ReviewScope::Everything);
+    }
     let mut files = scoring.changed_files.clone();
     if let Some(base_ref) = &scoring.git_diff {
         let mut cmd = std::process::Command::new("git");
@@ -323,5 +326,5 @@ fn resolve_changed_files(scoring: &ScoringOptions, source_root: Option<&Path>) -
             }
         }
     }
-    Ok(files)
+    Ok(ReviewScope::Changed(files))
 }
